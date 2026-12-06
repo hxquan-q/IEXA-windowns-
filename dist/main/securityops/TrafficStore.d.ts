@@ -30,11 +30,16 @@ export declare function redactHeaders(headers: Record<string, unknown> | undefin
 export declare class TrafficStore {
     private readonly root;
     private readonly directory;
-    private readonly store;
+    private readonly file;
+    private count;
     constructor(root: string, directory: string);
     static pathFor(directory: string, rootSessionId: string): string;
+    static legacyPathFor(directory: string, rootSessionId: string): string;
     static read(directory: string, rootSessionId: string): TrafficRecord[];
+    private sourceFile;
+    private writeAll;
     private readAll;
+    private recordCount;
     append(input: TrafficInput): TrafficRecord;
     list(limit?: number): TrafficRecord[];
     get(id: string): TrafficRecord | undefined;

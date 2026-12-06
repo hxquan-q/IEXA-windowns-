@@ -28,6 +28,30 @@ function hashRecord(record: Omit<EvidenceRecord, 'hash'>): string {
   return sha256(JSON.stringify(record));
 }
 
+/** Read only the tail needed for the final JSONL row instead of the whole chain. */
+async function readLastJsonLine(file: string): Promise<string> {
+  let handle;
+  try {
+    handle = await fs.open(file, 'r');
+    const stat = await handle.stat();
+    let position = stat.size;
+    let tail = Buffer.alloc(0);
+    while (position > 0) {
+      const size = Math.min(8192, position);
+      position -= size;
+      const chunk = Buffer.alloc(size);
+      await handle.read(chunk, 0, size, position);
+      tail = Buffer.concat([chunk, tail]);
+      const text = tail.toString('utf8').trimEnd();
+      const newline = text.lastIndexOf('\n');
+      if (newline >= 0) return text.slice(newline + 1);
+      if (position === 0) return text;
+    }
+    return '';
+  } catch { return ''; }
+  finally { if (handle) await handle.close().catch(() => undefined); }
+}
+
 export class EvidenceStore {
   private queue: Promise<unknown> = Promise.resolve();
   constructor(private readonly root: string) {}
@@ -40,8 +64,8 @@ export class EvidenceStore {
         const file = this.file(input.sessionId);
         let previousHash = '';
         try {
-          const lines = (await fs.readFile(file, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
-          if (lines.length) previousHash = String((JSON.parse(lines[lines.length - 1]) as EvidenceRecord).hash || '');
+          const last = await readLastJsonLine(file);
+          if (last) previousHash = String((JSON.parse(last) as EvidenceRecord).hash || '');
         } catch { /* new or unreadable chain starts fresh */ }
         const base = { ...input, previousHash };
         const record: EvidenceRecord = { ...base, hash: hashRecord(base) };

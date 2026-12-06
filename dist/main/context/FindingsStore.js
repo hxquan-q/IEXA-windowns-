@@ -48,6 +48,37 @@ const crypto_1 = require("crypto");
 const ORDER = ['critical', 'high', 'medium', 'low', 'info'];
 const sha256 = (value) => (0, crypto_1.createHash)('sha256').update(typeof value === 'string' ? value : JSON.stringify(value)).digest('hex');
 const hashFinding = (finding) => sha256(JSON.stringify(finding));
+/** Read only the tail needed for the final JSONL row instead of the whole chain. */
+async function readLastJsonLine(file) {
+    let handle;
+    try {
+        handle = await fs_1.promises.open(file, 'r');
+        const stat = await handle.stat();
+        let position = stat.size;
+        let tail = Buffer.alloc(0);
+        while (position > 0) {
+            const size = Math.min(8192, position);
+            position -= size;
+            const chunk = Buffer.alloc(size);
+            await handle.read(chunk, 0, size, position);
+            tail = Buffer.concat([chunk, tail]);
+            const text = tail.toString('utf8').trimEnd();
+            const newline = text.lastIndexOf('\n');
+            if (newline >= 0)
+                return text.slice(newline + 1);
+            if (position === 0)
+                return text;
+        }
+        return '';
+    }
+    catch {
+        return '';
+    }
+    finally {
+        if (handle)
+            await handle.close().catch(() => undefined);
+    }
+}
 class FindingsStore {
     root;
     queue = Promise.resolve();
@@ -62,9 +93,9 @@ class FindingsStore {
                 const file = this.file(input.sessionId);
                 let previousHash = '';
                 try {
-                    const lines = (await fs_1.promises.readFile(file, 'utf8')).trim().split(/\r?\n/).filter(Boolean);
-                    if (lines.length)
-                        previousHash = String(JSON.parse(lines[lines.length - 1]).hash || '');
+                    const last = await readLastJsonLine(file);
+                    if (last)
+                        previousHash = String(JSON.parse(last).hash || '');
                 }
                 catch { /* a new or unreadable chain starts fresh */ }
                 const base = {

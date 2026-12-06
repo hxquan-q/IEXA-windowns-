@@ -5,10 +5,14 @@
 // produced by the authorized scan tools and the local interception proxy. Header
 // values that identify a caller (Authorization, Cookie, Proxy-Authorization,
 // Set-Cookie) are redacted before storage; bodies keep only a short prefix.
+//
+// Records are JSONL so the common append path does not read and stringify the
+// whole traffic history. Older JSON-array files are migrated on first read;
+// compaction still rewrites the bounded file when the retention cap is reached.
 // =============================================================================
+import * as fs from 'fs';
 import * as path from 'path';
 import { createHash } from 'crypto';
-import { JsonStore } from '../persistence/JsonStore';
 
 export interface TrafficRecord {
   id: string;
@@ -70,32 +74,77 @@ function validate(records: unknown, root: string): TrafficRecord[] {
   return records as TrafficRecord[];
 }
 
+function parseRecords(raw: string, root: string): { records: TrafficRecord[]; legacyArray: boolean } {
+  const trimmed = raw.trim();
+  if (!trimmed) return { records: [], legacyArray: false };
+  if (trimmed.startsWith('[')) return { records: validate(JSON.parse(trimmed), root), legacyArray: true };
+  return {
+    records: validate(trimmed.split(/\r?\n/).filter(Boolean).map(line => JSON.parse(line)), root),
+    legacyArray: false,
+  };
+}
+
+function serializeRecords(records: TrafficRecord[]): string {
+  return records.length ? records.map(record => JSON.stringify(record)).join('\n') + '\n' : '';
+}
+
 export class TrafficStore {
-  private readonly store: JsonStore<TrafficRecord[]>;
+  private readonly file: string;
+  private count: number | undefined;
+
   constructor(private readonly root: string, private readonly directory: string) {
-    this.store = new JsonStore(TrafficStore.pathFor(directory, root), () => []);
+    this.file = TrafficStore.pathFor(directory, root);
   }
 
   static pathFor(directory: string, rootSessionId: string): string {
+    return path.join(directory, `${digest(rootSessionId)}.jsonl`);
+  }
+
+  static legacyPathFor(directory: string, rootSessionId: string): string {
     return path.join(directory, `${digest(rootSessionId)}.json`);
   }
 
   static read(directory: string, rootSessionId: string): TrafficRecord[] {
-    const store = new JsonStore<TrafficRecord[]>(TrafficStore.pathFor(directory, rootSessionId), () => []);
-    const loaded = store.loadSync();
-    return loaded ? validate(loaded, rootSessionId) : [];
+    const file = TrafficStore.pathFor(directory, rootSessionId);
+    const legacy = TrafficStore.legacyPathFor(directory, rootSessionId);
+    const source = fs.existsSync(file) ? file : legacy;
+    if (!fs.existsSync(source)) return [];
+    return parseRecords(fs.readFileSync(source, 'utf8'), rootSessionId).records;
+  }
+
+  private sourceFile(): string {
+    return fs.existsSync(this.file) ? this.file : TrafficStore.legacyPathFor(this.directory, this.root);
+  }
+
+  private writeAll(records: TrafficRecord[]): void {
+    fs.mkdirSync(this.directory, { recursive: true });
+    const temporary = `${this.file}.tmp`;
+    fs.writeFileSync(temporary, serializeRecords(records), 'utf8');
+    try { fs.renameSync(temporary, this.file); }
+    catch {
+      try { fs.copyFileSync(temporary, this.file); fs.rmSync(temporary, { force: true }); }
+      catch { fs.rmSync(temporary, { force: true }); throw new Error('流量记录保存失败。'); }
+    }
+    this.count = records.length;
   }
 
   private readAll(): TrafficRecord[] {
-    const loaded = this.store.loadSync();
-    return loaded ? validate(loaded, this.root) : [];
+    const source = this.sourceFile();
+    if (!fs.existsSync(source)) return [];
+    const parsed = parseRecords(fs.readFileSync(source, 'utf8'), this.root);
+    if (parsed.legacyArray || source !== this.file) this.writeAll(parsed.records);
+    this.count = parsed.records.length;
+    return parsed.records;
+  }
+
+  private recordCount(): number {
+    if (this.count === undefined) this.count = this.readAll().length;
+    return this.count;
   }
 
   append(input: TrafficInput): TrafficRecord {
     const url = String(input.url || '').trim();
     if (!url) throw new Error('流量 URL 不能为空。');
-    const records = this.readAll();
-    if (records.length >= MAX_RECORDS) records.splice(0, records.length - MAX_RECORDS + 1);
     const record: TrafficRecord = {
       id: `traffic_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`,
       ts: input.ts ?? Date.now(), sessionId: input.sessionId, method: String(input.method || 'GET').toUpperCase().slice(0, 12),
@@ -105,8 +154,16 @@ export class TrafficStore {
       requestBytes: Buffer.byteLength(String(input.requestBody || '')), responseBytes: Buffer.byteLength(String(input.responseBody || '')),
       source: input.source || 'manual',
     };
-    records.push(record);
-    this.store.saveSync(records);
+    fs.mkdirSync(this.directory, { recursive: true });
+    if (this.recordCount() >= MAX_RECORDS) {
+      const records = this.readAll();
+      if (records.length >= MAX_RECORDS) records.splice(0, records.length - MAX_RECORDS + 1);
+      records.push(record);
+      this.writeAll(records);
+    } else {
+      fs.appendFileSync(this.file, JSON.stringify(record) + '\n', 'utf8');
+      this.count = (this.count || 0) + 1;
+    }
     return { ...record };
   }
 
