@@ -43,6 +43,28 @@ test('children truly overlap, have unique identities, isolated histories and cop
   assert.equal(f.manager.detail(a.id).inputTokens, 3); const copy = f.manager.detail(a.id); copy.messages.length = 0; assert.equal(f.manager.detail(a.id).messages.length, 2);
 });
 
+test('role templates and orchestrated fan-out create bounded independent children', async t => {
+  const f = fixture(t);
+  assert.throws(() => f.manager.spawn('root', 'bad role', false, 'bad', 'attacker'), /Unknown sub-agent role/);
+  const direct = f.manager.spawn('root', 'map workspace', false, 'mapper', 'recon');
+  await f.manager.settleDescendants('root');
+  assert.match(f.runtimes[0].context, /Role: reconnaissance/);
+  assert.equal(f.manager.detail(direct.id).role, 'recon');
+
+  const orchestrate = f.manager.definitions('root').find(tool => tool.name === 'orchestrate_agents');
+  const result = await orchestrate.execute({ tasks: [
+    { message: 'audit evidence flow', nickname: 'audit', role: 'auditor' },
+    { message: 'draft final report', nickname: 'report', role: 'reporter' },
+  ] }, { signal: new AbortController().signal, sessionId: 'root', toolCallId: 'orchestrate-test', workspaceDir: f.directory });
+  assert.equal(result.success, true);
+  const agents = JSON.parse(result.output).agents;
+  assert.equal(agents.length, 2);
+  assert.deepEqual(agents.map(agent => agent.role), ['auditor', 'reporter']);
+  await f.manager.settleDescendants('root');
+  assert.equal(f.manager.detail(agents[0].id).status, 'completed');
+  assert.equal(f.manager.detail(agents[1].id).status, 'completed');
+});
+
 test('ownership, global open quota and nested depth are enforced; completed agents retain slots until close', async t => {
   const { manager } = fixture(t, { maxAgents: 3, maxDepth: 2 });
   const a = manager.spawn('root', 'A'), b = manager.spawn('root', 'B'), c = manager.spawn(a.id, 'C');

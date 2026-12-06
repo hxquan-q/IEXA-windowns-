@@ -17,7 +17,7 @@ export declare class BudgetManager {
     private readonly enforceInputTokenBudget;
     constructor(budget?: Partial<AgentBudget>);
     reset(): void;
-    beginTurn(): void;
+    beginTurn(settlement?: boolean): void;
     recordTool(): void;
     recordInputTokens(tokens: number): void;
     snapshot(): AgentBudgetState;

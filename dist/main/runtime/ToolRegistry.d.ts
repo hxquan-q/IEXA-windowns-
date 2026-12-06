@@ -17,6 +17,8 @@ export interface ToolDefinition extends AgentToolDefinition {
     timeoutMs?: number;
     filesystemAccess?: boolean;
     networkAccess?: boolean;
+    /** Input-aware concurrency check. Throwing is treated as unsafe by the runtime. */
+    parallelSafeFor?: (args: Record<string, unknown>) => boolean;
     execute: (args: Record<string, unknown>, context: ToolExecutionContext) => Promise<ToolExecutionResult>;
 }
 export declare function canonicalToolName(name: string): string;

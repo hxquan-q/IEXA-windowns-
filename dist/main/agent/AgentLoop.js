@@ -6,6 +6,7 @@
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.AgentLoop = exports.STREAM_RATE_VERSION = void 0;
 exports.compactToolResultForContext = compactToolResultForContext;
+const ToolRegistry_1 = require("../runtime/ToolRegistry");
 /**
  * Version of the persisted streaming-rate bookkeeping. Version 1 divided output
  * tokens by the whole stream (prefill included), so those records must not be
@@ -36,6 +37,24 @@ const TOOL_RESULT_COMPACT_AT = 1800;
 const MAX_REHYDRATED_HISTORY_TOKENS = 24000;
 const MAX_REHYDRATED_TEXT_CHARS = 6000;
 const MAX_REHYDRATED_TOOL_RESULTS_PER_TURN = 16;
+const SETTLEMENT_MAX_TURNS = 2;
+const SETTLEMENT_DISABLED_TOOLS = new Set([
+    'shell_execute',
+    'shell_session',
+    'desktop_control',
+    'file_write',
+    'file_edit',
+    'bot_create',
+    'bot_delete',
+    'schedule_create',
+    'schedule_manage',
+    'spawn_agent',
+    'orchestrate_agents',
+    'send_input',
+    'close_agent',
+    'resume_agent',
+]);
+const MAX_TURNS_SETTLEMENT_PROMPT = 'Maximum primary agent turns reached. Stop starting new work. Use at most read-only inspection if essential, then provide a concise checkpoint: what is complete, what remains, important files or artifacts, and the safest next step.';
 function compactToolResultForContext(output, toolName) {
     if (toolName === 'desktop_control') {
         // Desktop selectors and observation tokens are capabilities, not generic log
@@ -650,10 +669,14 @@ class AgentLoop {
         let turnCount = this.progress.turnCount;
         let streamRetryAttempt = 0;
         let contextOverflowRetryAttempt = 0;
+        let maxOutputTokensRecoveryCount = 0;
         let retryingTurn = false;
+        let settling = false;
+        let settleTurns = 0;
         const retryDelays = [2000, 5000, 10000];
         const maxTurns = this.config.toolRuntime.getBudget().maxTurns;
-        while ((turnCount < maxTurns || retryingTurn) && !this.isAborted) {
+        const maxTurnsError = () => `Reached maximum agent turns (${maxTurns}). The task may be too complex.`;
+        while ((turnCount < maxTurns || retryingTurn || settling) && !this.isAborted) {
             // Pause is honoured only at a step boundary: completed tool results are
             // already in history, so resuming re-asks the model with full context.
             if (this.pauseRequested) {
@@ -663,7 +686,7 @@ class AgentLoop {
             if (!retryingTurn) {
                 turnCount++;
                 try {
-                    this.config.toolRuntime.beginTurn();
+                    this.config.toolRuntime.beginTurn(settling);
                     callbacks.onTurnStart?.(turnCount);
                 }
                 catch (error) {
@@ -857,6 +880,23 @@ class AgentLoop {
                     ...(reasoningContent ? { reasoningContent } : {}),
                 };
                 this.agentHistory.push(assistantMsg);
+                // Harness-style max-output recovery: the partial assistant turn is
+                // already in history, so ask the model to continue from that exact point
+                // without treating the continuation as another primary turn.
+                if (stopReason === 'maxTokens' && toolCalls.length === 0) {
+                    if (maxOutputTokensRecoveryCount < 3) {
+                        maxOutputTokensRecoveryCount++;
+                        this.agentHistory.push({
+                            role: 'user',
+                            parts: [{ type: 'text', text: 'Output token limit hit. Resume directly — no apology, no recap of what you already wrote. Continue exactly where you left off.' }],
+                        });
+                        retryingTurn = true;
+                        continue;
+                    }
+                }
+                else {
+                    maxOutputTokensRecoveryCount = 0;
+                }
                 // A provider may report `stop`/`endTurn` even when it emitted a
                 // function call (notably Gemini and several OpenAI-compatible relays).
                 // The presence of a complete call is the authoritative execution
@@ -866,6 +906,10 @@ class AgentLoop {
                     // answered by the same running turn instead of being dropped.
                     if (this.drainPendingSteers())
                         continue;
+                    if (settling) {
+                        callbacks.onError(maxTurnsError());
+                        return;
+                    }
                     callbacks.onDone(stopReason);
                     return;
                 }
@@ -885,8 +929,8 @@ class AgentLoop {
                     }
                     const first = toolCalls[toolIndex];
                     let batchEnd = toolIndex;
-                    if (this.config.toolRuntime.isParallelSafe(first.name)) {
-                        while (batchEnd < toolCalls.length && this.config.toolRuntime.isParallelSafe(toolCalls[batchEnd].name))
+                    if (this.config.toolRuntime.isParallelSafe(first.name, first.args)) {
+                        while (batchEnd < toolCalls.length && this.config.toolRuntime.isParallelSafe(toolCalls[batchEnd].name, toolCalls[batchEnd].args))
                             batchEnd++;
                     }
                     else {
@@ -896,7 +940,9 @@ class AgentLoop {
                     const batchResults = await Promise.all(batch.map(async (tc) => {
                         const result = tc.parseError
                             ? { output: `Tool arguments could not be parsed: ${tc.parseError}. The tool was not executed.`, success: false }
-                            : await this.executeTool(tc.id, tc.name, tc.args);
+                            : settling && SETTLEMENT_DISABLED_TOOLS.has((0, ToolRegistry_1.canonicalToolName)(tc.name))
+                                ? { output: `Tool ${tc.name} is disabled during the max-turns settlement phase. Provide the checkpoint with the evidence already collected.`, success: false }
+                                : await this.executeTool(tc.id, tc.name, tc.args);
                         callbacks.onToolResult(tc.id, result);
                         return { tc, result };
                     }));
@@ -926,6 +972,23 @@ class AgentLoop {
                     role: 'user',
                     parts: toolResults,
                 });
+                if (!settling && turnCount >= maxTurns) {
+                    settling = true;
+                    settleTurns = 0;
+                    tools = tools.filter((tool) => !SETTLEMENT_DISABLED_TOOLS.has((0, ToolRegistry_1.canonicalToolName)(tool.name)));
+                    this.agentHistory.push({
+                        role: 'user',
+                        parts: [{ type: 'text', text: MAX_TURNS_SETTLEMENT_PROMPT }],
+                    });
+                    continue;
+                }
+                if (settling) {
+                    settleTurns++;
+                    if (settleTurns >= SETTLEMENT_MAX_TURNS) {
+                        callbacks.onError(maxTurnsError());
+                        return;
+                    }
+                }
                 // Continue so the model can inspect tool results even when the
                 // provider used a non-standard stop reason alongside the call.
             }
@@ -1007,7 +1070,7 @@ class AgentLoop {
         }
         // Max turns reached
         if (turnCount >= maxTurns) {
-            callbacks.onError(`Reached maximum agent turns (${maxTurns}). The task may be too complex.`);
+            callbacks.onError(maxTurnsError());
         }
     }
     isContextWindowExceededError(error) {

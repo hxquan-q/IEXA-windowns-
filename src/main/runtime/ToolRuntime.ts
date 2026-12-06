@@ -11,6 +11,12 @@ import { ToolScheduler } from './ToolScheduler';
 import { ToolLifecycle, ToolExecutionStatus } from './ToolLifecycle';
 import { LoopDetector } from './LoopDetector';
 import { ArtifactStore } from '../context/ArtifactStore';
+import { EvidenceStore, evidenceDigest, AuditAgentSummary, EvidenceRecord } from '../context/EvidenceStore';
+import { FindingsStore } from '../context/FindingsStore';
+import { SecurityToolkit } from '../securityops/SecurityToolkit';
+import { SecurityWorkspace } from '../securityops/SecurityWorkspace';
+import type { PostgresUsageStore } from '../persistence/PostgresUsageStore';
+import type { TaskPlanStore } from '../agent/TaskPlanStore';
 import { CommandPolicy } from '../tools/shell/CommandPolicy';
 import { DesktopAgent } from '../tools/DesktopAgent';
 import { desktopApplicationRoot } from '../tools/desktop/DesktopHelperPath';
@@ -33,13 +39,13 @@ export interface JobBridge {
   output(sessionId: string, jobId: string): { job: JobSummary; output: string; recorded: boolean } | null;
 }
 
-export interface ToolRuntimeConfig { workspaceDir: string; memoryDir: string; memoryEnabled?: boolean; auditDir?: string; permissionResolver?: ConstructorParameters<typeof PermissionManager>[1]; permissionMode?: PermissionMode; budget?: BudgetManager; desktopCaptureFrames?: boolean; pathMode?: 'workspace' | 'selected-roots'; selectedRoots?: readonly string[]; questionResolver?: QuestionResolver; hooks?: () => HookSpec[]; shellSessions?: ShellSessionTools; jobBridge?: JobBridge; goalStore?: GoalStore; bots?: { store: BotStore; callerTools: () => string[]; defaultProfile: () => string }; scheduledTasks?: { scheduler: TaskScheduler; defaultProfile: () => string; defaultSession: () => string }; }
+export interface ToolRuntimeConfig { workspaceDir: string; memoryDir: string; memoryEnabled?: boolean; auditDir?: string; evidenceRootSessionId?: string; securityDir?: string; approvals?: () => unknown; usageStore?: PostgresUsageStore; subAgentSummaries?: () => AuditAgentSummary[]; plan?: TaskPlanStore; permissionResolver?: ConstructorParameters<typeof PermissionManager>[1]; permissionMode?: PermissionMode; budget?: BudgetManager; desktopCaptureFrames?: boolean; pathMode?: 'workspace' | 'selected-roots'; selectedRoots?: readonly string[]; questionResolver?: QuestionResolver; hooks?: () => HookSpec[]; shellSessions?: ShellSessionTools; jobBridge?: JobBridge; goalStore?: GoalStore; bots?: { store: BotStore; callerTools: () => string[]; defaultProfile: () => string }; scheduledTasks?: { scheduler: TaskScheduler; defaultProfile: () => string; defaultSession: () => string }; }
 /** A tool that was advertised but has no store behind it in this build. */
 function notWired(name: string): ToolExecutionResult {
   return { output: `${name} 在此会话不可用：服务端未装配对应的存储。`, success: false, executionStatus: 'failed' };
 }
 
-const risk: Record<string, ToolDefinition['risk']> = { project_instructions: 'low', todo_write: 'low', ask_user: 'low', shell_execute: 'high', shell_session: 'high', job_list: 'low', job_output: 'low', goal: 'low', file_read: 'low', file_write: 'medium', file_edit: 'medium', grep: 'low', glob: 'low', browser_fetch: 'low', web_search: 'low', display_file: 'medium', memory_write: 'medium', memory_get: 'low', bot_list: 'low', bot_create: 'medium', bot_delete: 'high', schedule_list: 'low', schedule_create: 'medium', schedule_manage: 'high' };
+const risk: Record<string, ToolDefinition['risk']> = { project_instructions: 'low', todo_write: 'low', task_plan: 'medium', tool_catalog: 'low', security_scope: 'medium', vuln_scan: 'high', vuln_check: 'high', defense_review: 'medium', company_scope: 'medium', asset_graph: 'medium', coverage: 'low', blackboard: 'low', finding: 'medium', pentest_report: 'low', traffic: 'low', proxy: 'high', scopesentry_sync: 'medium', llm_pool: 'low', usage_db: 'low', health: 'low', ask_user: 'low', shell_execute: 'high', shell_session: 'high', job_list: 'low', job_output: 'low', audit_report: 'low', goal: 'low', file_read: 'low', file_write: 'medium', file_edit: 'medium', grep: 'low', glob: 'low', browser_fetch: 'low', web_search: 'low', display_file: 'medium', memory_write: 'medium', memory_get: 'low', bot_list: 'low', bot_create: 'medium', bot_delete: 'high', schedule_list: 'low', schedule_create: 'medium', schedule_manage: 'high' };
 
 export class ToolRuntime {
   readonly registry = new ToolRegistry();
@@ -58,6 +64,10 @@ export class ToolRuntime {
   private readonly loopDetector = new LoopDetector();
   private readonly commandPolicy = new CommandPolicy();
   private readonly artifacts: ArtifactStore;
+  private readonly evidence: EvidenceStore;
+  private readonly findings?: FindingsStore;
+  private readonly security?: SecurityToolkit;
+  private readonly workspace?: SecurityWorkspace;
   private readonly botTools?: BotTools;
   private readonly scheduleTools?: ScheduledTaskTools;
   private allowedTools: Set<string> | null = null;
@@ -73,6 +83,25 @@ export class ToolRuntime {
     this.memory = new MemoryTools(config.memoryDir);
     this.desktop = new DesktopAgent(desktopApplicationRoot(), config.desktopCaptureFrames === true, path.join(config.auditDir || path.join(config.workspaceDir, '.iexa-audit'), 'desktop'));
     this.artifacts = new ArtifactStore(path.join(config.workspaceDir, '.iexa-artifacts'));
+    this.evidence = new EvidenceStore(path.join(config.workspaceDir, '.iexa-artifacts', 'evidence'));
+    this.findings = config.securityDir ? new FindingsStore(path.join(config.securityDir, 'findings')) : undefined;
+    this.security = config.securityDir ? new SecurityToolkit({
+      rootSessionId: config.evidenceRootSessionId || 'default',
+      scopeDirectory: path.join(config.securityDir, 'scopes'),
+      workspaceDir: config.workspaceDir,
+      findings: this.findings,
+    }) : undefined;
+    this.workspace = config.securityDir && this.findings ? new SecurityWorkspace({
+      rootSessionId: config.evidenceRootSessionId || 'default',
+      directory: config.securityDir,
+      workspaceDir: config.workspaceDir,
+      findings: this.findings,
+      evidence: this.evidence,
+      taskPlan: () => config.plan?.summary() || undefined,
+      agents: () => config.subAgentSummaries?.() || [],
+      approvals: config.approvals,
+      usageStore: config.usageStore,
+    }) : undefined;
     if (config.bots) this.botTools = new BotTools(config.bots.store, config.bots.callerTools, config.bots.defaultProfile);
     if (config.scheduledTasks) {
       this.scheduleTools = new ScheduledTaskTools(config.scheduledTasks.scheduler, config.scheduledTasks.defaultProfile, config.scheduledTasks.defaultSession);
@@ -82,8 +111,16 @@ export class ToolRuntime {
   grantPermission(sessionId: string, toolName: string): void { this.permissions.grant(sessionId, toolName); }
   setPermissionMode(mode: PermissionMode): void { this.permissionMode = mode; this.permissions.setMode(mode); }
   private pathPolicy(): Omit<PathPolicy, 'workspaceDir'> { return { permissionMode: this.permissionMode, mode: this.config.pathMode || 'workspace', roots: this.config.selectedRoots }; }
-  isParallelSafe(name: string): boolean { return this.registry.get(name)?.parallelSafe === true; }
-  definitions(): AgentToolDefinition[] { return this.registry.list().map(({ execute: _execute, risk: _risk, parallelSafe: _parallelSafe, cancellable: _cancellable, requiresApproval: _approval, timeoutMs: _timeout, filesystemAccess: _fs, networkAccess: _net, ...definition }) => definition); }
+  isParallelSafe(name: string, args?: Record<string, unknown>): boolean {
+    const tool = this.registry.get(name);
+    if (!tool) return false;
+    try {
+      return tool.parallelSafeFor ? tool.parallelSafeFor(args || {}) === true : tool.parallelSafe === true;
+    } catch {
+      return false;
+    }
+  }
+  definitions(): AgentToolDefinition[] { return this.registry.list().map(({ execute: _execute, risk: _risk, parallelSafe: _parallelSafe, parallelSafeFor: _parallelSafeFor, cancellable: _cancellable, requiresApproval: _approval, timeoutMs: _timeout, filesystemAccess: _fs, networkAccess: _net, ...definition }) => definition); }
   async execute(name: string, args: Record<string, unknown>, context: ToolExecutionContext): Promise<ToolExecutionResult> {
     // Alias resolution happens before validation and fingerprinting so `edit`
     // and `file_edit` share permissions, dedupe and execution semantics.
@@ -194,9 +231,17 @@ export class ToolRuntime {
     }
     const terminal = emit(result.executionStatus!);
     result.durationMs ??= terminal?.durationMs ?? 0;
+    await this.evidence.append({
+      ts: Date.now(), sessionId: context.sessionId, rootSessionId: this.config.evidenceRootSessionId || context.sessionId, toolCallId: context.toolCallId, tool: name,
+      status: result.executionStatus || 'failed', success: result.success, durationMs: result.durationMs,
+      argsSha256: evidenceDigest(name === 'finding' ? { ...args, poc: '[redacted]' } : args),
+      outputSha256: evidenceDigest(result.output || ''), outputChars: (result.output || '').length,
+      artifacts: result.artifacts?.map(item => ({ path: item.path, kind: item.kind, size: item.size })),
+    });
     return result;
   }
   getToolExecutions() { return this.lifecycle.snapshot(); }
+  getSecurityWorkspace(): SecurityWorkspace | undefined { return this.workspace; }
   getBudget(): ReturnType<BudgetManager['snapshot']> { return this.budget.snapshot(); }
   /** ask_user: render an interactive card and resolve once the user answers (or the wait ends). */
   private async askUser(args: Record<string, unknown>, context: ToolExecutionContext): Promise<ToolExecutionResult> {
@@ -217,7 +262,7 @@ export class ToolRuntime {
     this.allowedTools = allowedTools ? new Set(allowedTools) : null;
     this.budget.reset(); this.loopDetector.reset();
   }
-  beginTurn(): void { this.budget.beginTurn(); }
+  beginTurn(settlement = false): void { this.budget.beginTurn(settlement); }
   recordInputTokens(tokens: number): void { this.budget.recordInputTokens(tokens); }
   registerDynamicTool(definition: AgentToolDefinition, execute: ToolDefinition['execute'], options: Partial<ToolDefinition> = {}): void {
     if (this.registry.has(definition.name)) return;
@@ -232,9 +277,11 @@ export class ToolRuntime {
       for (const item of raw) { if (!item || typeof item !== 'object') return { output: 'Error: every todo must be an object.', success: false }; const content = String((item as Record<string, unknown>).content || '').trim(); const status = String((item as Record<string, unknown>).status || ''); if (!content || content.length > 240 || !['pending', 'in_progress', 'completed'].includes(status)) return { output: 'Error: invalid todo item.', success: false }; if (seen.has(content.toLowerCase())) return { output: 'Error: duplicate todo content.', success: false }; seen.add(content.toLowerCase()); if (status === 'in_progress') inProgress++; todos.push({ content, status: status as NonNullable<ToolExecutionResult['todos']>[number]['status'] }); }
       if (inProgress > 1) return { output: 'Error: at most one todo may be in_progress.', success: false }; const completed = todos.filter((t) => t.status === 'completed').length; const active = todos.filter((t) => t.status === 'in_progress').length; return { output: `Todo plan updated: ${todos.length - completed - active} pending, ${active} in progress, ${completed} completed.`, success: true, todos };
     };
-    const surface = { shellSession: !!this.config.shellSessions, jobs: !!this.config.jobBridge, goal: !!this.config.goalStore, bots: !!this.config.bots, scheduledTasks: !!this.config.scheduledTasks };
+    const surface = { shellSession: !!this.config.shellSessions, jobs: !!this.config.jobBridge, goal: !!this.config.goalStore, bots: !!this.config.bots, scheduledTasks: !!this.config.scheduledTasks, taskPlan: !!this.config.plan, security: !!this.security, securityWorkspace: !!this.workspace };
     for (const definition of makeAgentTools(this.config.memoryEnabled !== false, surface)) {
       add(definition, async (args, context) => {
+        if (definition.name === 'task_plan') return this.taskPlan(args, context);
+        if (definition.name === 'tool_catalog') return this.toolCatalog(context.sessionId);
         if (definition.name === 'desktop_control') return this.desktop.execute(args, context.signal, {
           owner: context.sessionId, operationId: `${this.lifecycle.runId}:${context.toolCallId}`,
           onEvent: desktop => { if (!context.signal.aborted) { try { context.onToolState?.(this.lifecycle.progress(context.sessionId, context.toolCallId, desktop)); } catch {} } },
@@ -269,14 +316,116 @@ export class ToolRuntime {
         if (definition.name === 'shell_session') return this.config.shellSessions!.execute(String(args.action || 'list'), args, context.sessionId, context.signal, context.workspaceDir);
         if (definition.name === 'job_list') return this.listJobs(args, context.sessionId);
         if (definition.name === 'job_output') return this.jobOutput(args, context.sessionId);
+        if (definition.name === 'audit_report') return this.auditReport(context.sessionId);
+        if (definition.name === 'security_scope') return this.security!.scope(args, context.sessionId);
+        if (definition.name === 'vuln_scan') return this.security!.vulnerabilityScan(args, context.sessionId, context.signal);
+        if (definition.name === 'vuln_check') return this.security!.vulnerabilityCheck(args, context.sessionId, context.signal);
+        if (definition.name === 'defense_review') return this.security!.defenseReview(args, context.sessionId, context.signal);
+        if (definition.name === 'company_scope') return this.workspace!.companyScope(args, context.sessionId);
+        if (definition.name === 'asset_graph') return this.workspace!.assetGraph(args, context.sessionId);
+        if (definition.name === 'coverage') return this.workspace!.coverage(args);
+        if (definition.name === 'blackboard') return this.workspace!.blackboardTool(args, context.sessionId);
+        if (definition.name === 'finding') return this.workspace!.findingsTool(args, context.sessionId);
+        if (definition.name === 'pentest_report') return this.workspace!.pentestReport(context.sessionId);
+        if (definition.name === 'traffic') return this.workspace!.trafficTool(args);
+        if (definition.name === 'proxy') return this.workspace!.proxyTool(args, context.sessionId);
+        if (definition.name === 'scopesentry_sync') return this.workspace!.scopeSentry(args);
+        if (definition.name === 'llm_pool') return this.workspace!.llmPool(args);
+        if (definition.name === 'usage_db') return this.workspace!.usageDb(args);
+        if (definition.name === 'health') return { output: JSON.stringify(this.workspace!.health(), null, 2), success: true };
         if (definition.name === 'goal') return this.goal(args, context.sessionId);
         const filePath = String(args.path || ''); const resolved = await this.sandbox.resolve(filePath, { ...this.pathPolicy(), workspaceDir: this.config.workspaceDir, allowMissing: definition.name === 'file_write' });
         if (definition.name === 'file_read') { const result = await this.files.readFile(resolved.path, this.config.workspaceDir, { offset: args.offset ? Number(args.offset) : undefined, lines: args.lines ? Number(args.lines) : undefined, maxLength: args.max_length ? Number(args.max_length) : undefined, direction: args.direction as 'head' | 'tail' | undefined }); if (result.success) onSkillRead?.(resolved.path); return result; }
         if (definition.name === 'file_write') { const result = await this.files.writeFile(resolved.path, String(args.content || ''), this.config.workspaceDir, { append: args.append === true, createDirs: args.create_dirs === true }); if (result.success) onSkillWrite?.(resolved.path); return result; }
         if (definition.name === 'file_edit') { const result = await this.files.editFile(resolved.path, String(args.old_string || ''), String(args.new_string || ''), this.config.workspaceDir, args.replace_all === true); if (result.success) onSkillWrite?.(resolved.path); return result; }
         return buildMediaDisplayResult(resolved.path, this.config.workspaceDir, this.pathPolicy());
-      }, { risk: definition.name === 'desktop_control' ? 'medium' : risk[definition.name], parallelSafe: definition.name === 'project_instructions' || definition.name === 'file_read' || definition.name === 'memory_get' || definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'grep' || definition.name === 'glob' || definition.name === 'job_list' || definition.name === 'job_output', cancellable: definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'shell_execute' || definition.name === 'shell_session' || definition.name === 'desktop_control' || definition.name === 'ask_user' || definition.name === 'grep' || definition.name === 'glob', requiresApproval: definition.name === 'desktop_control' ? false : risk[definition.name] === 'high' });
+      }, { risk: definition.name === 'desktop_control' ? 'medium' : risk[definition.name], parallelSafe: definition.name === 'project_instructions' || definition.name === 'file_read' || definition.name === 'memory_get' || definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'grep' || definition.name === 'glob' || definition.name === 'job_list' || definition.name === 'job_output', cancellable: definition.name === 'browser_fetch' || definition.name === 'web_search' || definition.name === 'shell_execute' || definition.name === 'shell_session' || definition.name === 'desktop_control' || definition.name === 'ask_user' || definition.name === 'grep' || definition.name === 'glob' || definition.name === 'vuln_scan' || definition.name === 'vuln_check' || definition.name === 'defense_review' || definition.name === 'pentest_report' || definition.name === 'proxy' || definition.name === 'scopesentry_sync' || definition.name === 'finding', requiresApproval: definition.name === 'desktop_control' ? false : risk[definition.name] === 'high' });
     }
+  }
+
+  /** Append an orchestration event (task/agent) to the tamper-evident chain. */
+  recordEvidence(input: Omit<EvidenceRecord, 'previousHash' | 'hash'>): void { void this.evidence.append(input); }
+
+  private taskPlan(args: Record<string, unknown>, context: ToolExecutionContext): ToolExecutionResult {
+    const plan = this.config.plan!;
+    const action = String(args.action || 'list');
+    const actor = context.sessionId;
+    const root = this.config.evidenceRootSessionId || context.sessionId;
+    const isRoot = actor === root;
+    const taskId = String(args.task_id || '').trim();
+    try {
+      if (action === 'create' || action === 'add') {
+        if (!isRoot) return { output: '只有主代理可以创建或追加任务计划；子代理用 action=update 更新分配给自己的任务。', success: false };
+        const result = action === 'create' ? plan.create(args, actor) : plan.add(args, actor);
+        return { output: `${action === 'create' ? '任务计划已建立' : '任务已追加'}（revision ${result.revision}）。\n\n${plan.format()}`, success: true };
+      }
+      if (action === 'list' || action === 'get') return { output: plan.format(), success: true };
+      if (action === 'next') return { output: plan.formatNext(Number(args.limit) || 3), success: true };
+      if (action === 'update') {
+        if (!taskId) return { output: 'action=update 需要 task_id。', success: false };
+        const current = plan.find(taskId);
+        if (!current) return { output: `没有任务 ${taskId}；用 action=list 查看 id。`, success: false };
+        if (!isRoot && current.assignedAgentId !== actor) return { output: '子代理只能更新分配给自己的任务。', success: false };
+        const status = args.status === undefined ? undefined : String(args.status);
+        if (status !== undefined && !['pending', 'ready', 'in_progress', 'blocked', 'completed', 'failed', 'cancelled'].includes(status)) {
+          return { output: 'status 只能是 pending / ready / in_progress / blocked / completed / failed / cancelled；interrupted 由重启恢复产生。', success: false };
+        }
+        const patch: Record<string, unknown> = {};
+        if (status !== undefined) patch.status = status;
+        if (args.note !== undefined) patch.note = args.note;
+        if (args.title !== undefined) patch.title = args.title;
+        if (args.objective !== undefined) patch.objective = args.objective;
+        if (args.role !== undefined) patch.role = args.role;
+        if (!Object.keys(patch).length) return { output: 'action=update 至少需要 status / note / title / objective / role 之一。', success: false };
+        const updated = plan.update(taskId, patch, actor);
+        return { output: `任务 \`${taskId}\` 已更新为 ${updated.status}。\n\n${plan.format()}`, success: true };
+      }
+      if (action === 'resume') {
+        if (!taskId) return { output: 'action=resume 需要 task_id。', success: false };
+        if (!isRoot) return { output: '只有主代理可以恢复任务。', success: false };
+        const updated = plan.resume(taskId, actor, args.note === undefined ? undefined : String(args.note));
+        return { output: `任务 \`${taskId}\` 已恢复为 ${updated.status}。\n\n${plan.format()}`, success: true };
+      }
+      return { output: `未知 action: ${action}。可用 create / add / update / resume / next / list。`, success: false };
+    } catch (error) { return { output: (error as Error).message || '任务计划操作失败。', success: false }; }
+  }
+
+  private async toolCatalog(sessionId: string): Promise<ToolExecutionResult> {
+    const definitions = this.registry.list();
+    const records = await this.evidence.readAll(sessionId);
+    const stats = new Map<string, { count: number; failed: number; durationMs: number; last: number }>();
+    for (const record of records) {
+      if (record.kind === 'task' || record.kind === 'agent') continue;
+      const stat = stats.get(record.tool) || { count: 0, failed: 0, durationMs: 0, last: 0 };
+      stat.count++; if (!record.success) stat.failed++; stat.durationMs += Number(record.durationMs) || 0; stat.last = Math.max(stat.last, record.ts);
+      stats.set(record.tool, stat);
+    }
+    const rows = definitions.map(definition => {
+      const stat = stats.get(definition.name);
+      const average = stat && stat.count ? `${Math.round(stat.durationMs / stat.count)}ms` : '—';
+      return `| \`${definition.name}\` | ${definition.risk || 'medium'} | ${stat?.count ?? 0} | ${stat?.failed ?? 0} | ${average} | ${stat ? new Date(stat.last).toISOString().slice(0, 19).replace('T', ' ') : '—'} |`;
+    }).join('\n');
+    const unused = definitions.filter(definition => !stats.has(definition.name)).map(definition => `\`${definition.name}\``);
+    return {
+      output: `## 工具目录（${definitions.length} 个）\n\n| 工具 | 风险 | 执行次数 | 失败 | 平均耗时 | 最近使用（UTC） |\n|---|---|---:|---:|---:|---|\n${rows}\n\n${unused.length ? `本对话尚未使用：${unused.join('、')}。` : '本对话中每个已注册工具都至少执行过一次。'}`,
+      success: true,
+    };
+  }
+
+  private async auditReport(sessionId: string): Promise<ToolExecutionResult> {
+    const root = this.config.evidenceRootSessionId || sessionId;
+    const isRoot = sessionId === root;
+    const findings = isRoot ? await this.findings?.summary(root) : undefined;
+    const findingsVerified = await this.findings?.verifyAll(root);
+    const report = await this.evidence.report(sessionId, this.config.subAgentSummaries?.() || [],
+      sessionId === root ? this.config.plan?.summary() || undefined : undefined, findings, findingsVerified);
+    if (!report.recordCount) return { output: '(本对话还没有证据记录；先执行至少一个工具后再生成审计报告)', success: false };
+    const findingLine = findings ? `安全发现：${findings.length} 个；发现链校验：${findingsVerified?.ok === false ? '未通过' : '通过'}。` : '';
+    return {
+      output: `审计报告已生成：${report.path}\n证据记录：${report.recordCount} 条；哈希链校验：${report.verified ? '通过' : '未通过'}。${findingLine}报告只包含执行索引和摘要哈希，完整输出请通过 job_output 或对应 artifact 查看。`,
+      success: report.verified && (findingsVerified?.ok !== false),
+      artifacts: [{ kind: 'file', path: report.path, mimeType: 'text/markdown', size: report.size }],
+    };
   }
 
   private listJobs(args: Record<string, unknown>, sessionId: string): ToolExecutionResult {

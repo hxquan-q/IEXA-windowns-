@@ -30,7 +30,7 @@ class BudgetManager {
         this.state = this.createState();
     }
     reset() { this.state = this.createState(); }
-    beginTurn() { this.ensureRuntime(); if (++this.state.turns > this.state.maxTurns)
+    beginTurn(settlement = false) { this.ensureRuntime(); if (++this.state.turns > this.state.maxTurns && !settlement)
         throw new IexaError_1.IexaError('BUDGET_TURNS', 'RUNTIME', '已达到本次任务的最大执行轮数。'); }
     recordTool() { this.ensureRuntime(); if (++this.state.toolCalls > this.state.maxToolCalls)
         throw new IexaError_1.IexaError('BUDGET_TOOLS', 'RUNTIME', '已达到本次任务的最大工具调用数。'); }

@@ -9,6 +9,8 @@ const Trace_1 = require("../observability/Trace");
 const Metrics_1 = require("../observability/Metrics");
 const CostTracker_1 = require("../observability/CostTracker");
 const SubAgentManager_1 = require("./SubAgentManager");
+const TaskPlanStore_1 = require("../agent/TaskPlanStore");
+const EvidenceStore_1 = require("../context/EvidenceStore");
 const TraceStore_1 = require("../observability/TraceStore");
 const AbortWait_1 = require("./AbortWait");
 class AgentRuntime {
@@ -27,6 +29,8 @@ class AgentRuntime {
     state;
     activeRun = false;
     subAgents;
+    plan;
+    subAgentStatuses = new Map();
     permissionMode;
     constructor(config) {
         this.config = config;
@@ -34,18 +38,31 @@ class AgentRuntime {
         this.costs = new CostTracker_1.CostTracker(config.provider.name, config.provider.model);
         this.budget = new BudgetManager_1.BudgetManager(config.budget);
         this.traceStore = config.traceDir ? new TraceStore_1.TraceStore(config.traceDir) : undefined;
-        this.tools = new ToolRuntime_1.ToolRuntime({ workspaceDir: config.workspaceDir, memoryDir: config.memoryDir, memoryEnabled: config.memoryEnabled, auditDir: config.auditDir, permissionResolver: config.permissionResolver, permissionMode: config.permissionMode, budget: this.budget, desktopCaptureFrames: config.desktopCaptureFrames, questionResolver: config.questionResolver, hooks: config.hooks, shellSessions: config.shellSessions, jobBridge: config.jobBridge, goalStore: config.goalStore, bots: config.bots, scheduledTasks: config.scheduledTasks });
+        // The root session owns one durable plan; children share the same store so
+        // a task assigned to a child and marked by it is the same record.
+        this.plan = config.taskPlan || (config.planDir
+            ? new TaskPlanStore_1.TaskPlanStore({ directory: config.planDir, rootSessionId: config.evidenceRootSessionId || config.sessionId })
+            : undefined);
+        this.tools = new ToolRuntime_1.ToolRuntime({ workspaceDir: config.workspaceDir, memoryDir: config.memoryDir, memoryEnabled: config.memoryEnabled, auditDir: config.auditDir, evidenceRootSessionId: config.evidenceRootSessionId || config.sessionId, securityDir: config.securityDir, usageStore: config.usageStore, approvals: config.approvals, subAgentSummaries: () => this.subAgents?.list() || [], plan: this.plan, permissionResolver: config.permissionResolver, permissionMode: config.permissionMode, budget: this.budget, desktopCaptureFrames: config.desktopCaptureFrames, questionResolver: config.questionResolver, hooks: config.hooks, shellSessions: config.shellSessions, jobBridge: config.jobBridge, goalStore: config.goalStore, bots: config.bots, scheduledTasks: config.scheduledTasks });
         this.tools.registerDefaults(config.onSkillRead, config.onSkillWrite);
         this.loop = new AgentLoop_1.AgentLoop({ ...config, sessionId: config.sessionId, toolRuntime: this.tools, getAbortSignal: () => this.cancellation.signal(config.sessionId) });
         this.subAgents = config.subAgentTree || (config.subAgentDir ? new SubAgentManager_1.SubAgentManager({
             rootSessionId: config.sessionId, directory: config.subAgentDir, model: config.provider.model,
-            workspaceDir: config.workspaceDir, rootContext: () => this.contextSnapshot(), onChange: config.onSubAgentChange,
+            workspaceDir: config.workspaceDir, rootContext: () => this.contextSnapshot(),
+            onChange: agent => {
+                config.onSubAgentChange?.(agent);
+                if (!config.subAgentTree) {
+                    this.recordAgentChange(agent);
+                    this.reconcilePlan(agent);
+                }
+            },
+            plan: this.plan,
             onUsage: config.onSubAgentUsage,
             factory: (record, manager) => {
                 if (record.model !== config.provider.model)
                     throw new Error('子代理原模型与当前模型不同；请切回原模型后继续，避免静默替换。');
-                return new AgentRuntime({ ...config, sessionId: record.id, subAgentTree: manager, workspaceDir: record.workspaceDir,
-                    subAgentDir: undefined, permissionMode: this.permissionMode,
+                return new AgentRuntime({ ...config, sessionId: record.id, evidenceRootSessionId: record.rootSessionId, subAgentTree: manager, workspaceDir: record.workspaceDir,
+                    taskPlan: this.plan, subAgentDir: undefined, permissionMode: this.permissionMode,
                     permissionResolver: config.permissionResolver ? request => config.permissionResolver({ ...request,
                         sessionId: config.sessionId, toolCallId: `${record.id}:${request.toolCallId || ''}` }) : undefined,
                     questionResolver: config.questionResolver ? request => config.questionResolver({ ...request,
@@ -55,6 +72,17 @@ class AgentRuntime {
         }) : undefined);
         for (const definition of this.subAgents?.definitions(config.sessionId) || [])
             this.tools.registry.register(definition);
+        if (!config.subAgentTree && this.plan) {
+            this.plan.setOnChange(change => this.recordTaskChange(change));
+            // Recovery is explicit: a task that was running when the process died is
+            // marked interrupted, then released for re-assignment when its child is
+            // also gone. No task is replayed automatically.
+            for (const agent of this.subAgents?.list() || [])
+                if (agent.status === 'interrupted')
+                    this.recordAgentChange(agent);
+            this.plan.recover(this.config.sessionId);
+            this.plan.reconcileAgents(this.subAgents?.list() || [], this.config.sessionId);
+        }
         this.state = { sessionId: config.sessionId, status: 'idle', turn: 0, toolCalls: 0, startedAt: 0, updatedAt: Date.now(), budget: this.budget.snapshot() };
     }
     async initialize() { await this.tools.initialize(); await this.loop.initialize(); }
@@ -166,6 +194,50 @@ class AgentRuntime {
      */
     workspaceRoot() { return this.config.workspaceDir; }
     getSubAgents() { return this.subAgents; }
+    getTaskPlan() { return this.plan; }
+    getSecurityWorkspace() { return this.tools.getSecurityWorkspace(); }
+    /** Release or block a task when its child reaches a terminal state. */
+    reconcilePlan(agent) {
+        if (!this.plan || !['completed', 'failed', 'cancelled', 'interrupted', 'closed'].includes(agent.status))
+            return;
+        this.plan.reconcileAgents(this.subAgents?.list() || [{ id: agent.id, status: agent.status }], this.config.sessionId);
+    }
+    /** Record spawn/terminal transitions once; streaming deltas reuse the same status. */
+    recordAgentChange(agent) {
+        const previous = this.subAgentStatuses.get(agent.id);
+        if (previous === agent.status)
+            return;
+        this.subAgentStatuses.set(agent.id, agent.status);
+        const terminal = ['completed', 'failed', 'cancelled', 'interrupted', 'closed'].includes(agent.status);
+        if (previous !== undefined && !terminal)
+            return;
+        this.tools.recordEvidence({
+            ts: Date.now(), sessionId: this.config.sessionId, rootSessionId: this.config.sessionId,
+            toolCallId: `agent:${agent.id}:${agent.updatedAt}:${agent.status}`,
+            tool: 'subagent', status: agent.status,
+            success: !['failed', 'cancelled', 'interrupted'].includes(agent.status),
+            durationMs: agent.status === 'queued' ? 0 : Math.max(0, agent.updatedAt - agent.createdAt),
+            argsSha256: (0, EvidenceStore_1.evidenceDigest)({ role: agent.role || 'general', depth: agent.depth, parentId: agent.parentId }),
+            outputSha256: (0, EvidenceStore_1.evidenceDigest)(agent.output || ''),
+            outputChars: (agent.output || '').length,
+            kind: 'agent', subjectId: agent.id, label: agent.nickname.slice(0, 140),
+        });
+    }
+    /** Task transitions join the root evidence chain so the timeline is one proof. */
+    recordTaskChange(change) {
+        const task = change.task;
+        this.tools.recordEvidence({
+            ts: Date.now(), sessionId: this.config.sessionId, rootSessionId: this.config.sessionId,
+            toolCallId: `task:${task.id}:${task.updatedAt}:${change.action}`,
+            tool: 'task_plan', status: task.status,
+            success: !['failed', 'cancelled', 'interrupted'].includes(task.status),
+            durationMs: task.startedAt ? Math.max(0, Date.now() - task.startedAt) : 0,
+            argsSha256: (0, EvidenceStore_1.evidenceDigest)({ action: change.action, actor: change.actor, status: task.status }),
+            outputSha256: (0, EvidenceStore_1.evidenceDigest)({ title: task.title, note: task.note || '' }),
+            outputChars: task.title.length + (task.note?.length || 0),
+            kind: 'task', subjectId: task.id, label: task.title.slice(0, 140),
+        });
+    }
     hasBackgroundWork() { return this.subAgents?.hasActiveWork() || false; }
     contextSnapshot() { return this.loop.contextSnapshot(); }
     reset() { this.loop.reset(); }

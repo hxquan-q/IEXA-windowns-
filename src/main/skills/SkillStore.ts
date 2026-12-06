@@ -497,7 +497,56 @@ function xmlEscape(s: string): string {
 
 /** Install a couple of built-in example skills if none exist */
 export function ensureBundledSkills(store: SkillStore): void {
-  if (store.list().length > 0) return;
+  const present = new Set(store.list().map(skill => skill.id));
+  // Native security workflows are always offered unless the user already has a
+  // skill with the same id; existing skills are never overwritten.
+  const importMissing = (id: string, body: string): void => { if (!present.has(id)) store.importFromContent(body, 'bundled'); };
+  importMissing('security-recon', `---
+name: security-recon
+description: 授权范围内的资产侦察与探索图：先声明 company scope，再建资产图、覆盖率与任务计划。
+version: 1.0.0
+---
+
+# Security Recon
+
+1. 先用 \`security_scope set\` 声明授权来源、目标与能力；不要扫描范围外目标。
+2. \`company_scope set\` 设置公司 scope；\`asset_graph add\` 把主机/URL/仓库加入探索图。
+3. 授权扫描用 \`vuln_scan\`（ports/tls/web），必要时 \`vuln_check\` 验证一个注入点。
+4. \`coverage\` 查看资产覆盖率；\`asset_graph task\` 把计划任务写入图中，\`task_plan\` 维护依赖。
+5. 结束用 \`pentest_report\` 汇总范围、资产、覆盖率、发现与执行时间线。
+`, );
+
+  importMissing('vuln-verify', `---
+name: vuln-verify
+description: 授权漏洞验证与复测：记录 finding、PoC，复测修复结果并进入报告。
+version: 1.0.0
+---
+
+# Vulnerability Verify
+
+1. 先确认目标在 \`security_scope\` 内，并声明 \`exploit\` 能力。
+2. \`vuln_check\` 只发一个无害标记和一个单引号，检查反射/数据库错误信号；不串联利用链、不窃取数据。
+3. 用 \`finding action=create\` 记录严重等级、目标、证据与 PoC；\`finding action=list\` 取得 lifecycle id。
+4. 修复后用 \`finding action=retest\` 记录 passed/failed/inconclusive；不要把凭据写进证据或输出。
+5. \`pentest_report\` 会带上 PoC、复测状态和证据链校验结果。
+`, );
+
+  importMissing('pentest-report', `---
+name: pentest-report
+description: 生成渗透测试报告：公司 scope、资产图与覆盖率、finding/PoC/复测、执行时间线。
+version: 1.0.0
+---
+
+# Pentest Report
+
+1. 先 \`audit_report\` 或 \`pentest_report\` 前确认已有证据与发现。
+2. 报告包含：摘要、范围与授权、资产与覆盖率、漏洞发现（PoC/复测）、任务计划、执行时间线、证据完整性。
+3. 报告只索引摘要与脱敏证据；完整输出在 artifact 与安全存储中。
+4. 用 \`tool_catalog\` 检查工具覆盖；用 \`traffic\` 查看代理/扫描记录的脱敏流量。
+5. 报告路径返回给用户；不要把密钥、口令或完整凭据写进报告。
+`, );
+
+  if (present.size > 0) return;
 
   store.importFromContent(`---
 name: code-review

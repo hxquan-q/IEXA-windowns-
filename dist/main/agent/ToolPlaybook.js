@@ -77,6 +77,9 @@ exports.TOOL_PLAYBOOK = `## 工具路由与调用规则
 - 读指定网页 → \`browser_fetch\`；找资料或最新信息 → \`web_search\`。不要凭记忆编 URL。
 - 真实窗口交互 → \`desktop_control\`；能用 CLI 或 API 完成的应用任务不要点界面。
 - 多步任务 → \`goal\` 记录目标，\`todo_write\` 列步骤；需要用户拍板 → \`ask_user\`。
+- 跨压缩/重启、依赖或多代理分工 → \`task_plan\`；子代理用 \`spawn_agent task_id\` 领取 ready 任务。
+- 收尾审计 → \`audit_report\`（含执行时间线）；想先看工具覆盖与失败 → \`tool_catalog\`。
+- 授权范围内的漏洞扫描 / 攻击面 → 先 \`security_scope\`，再 \`vuln_scan\`；授权漏洞验证 → \`vuln_check\`；Web / 工作区防御 → \`defense_review\`。不要提供凭据爆破或入侵利用执行。
 - 结果被截断 → \`job_output\` 按 id 取回；不要重跑命令。
 
 **调用**

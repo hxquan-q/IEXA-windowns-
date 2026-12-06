@@ -15,6 +15,7 @@
 <link rel="stylesheet" href="styles/market.css">
 <link rel="stylesheet" href="styles/codepreview.css">
 <link rel="stylesheet" href="styles/settings.css">
+<link rel="stylesheet" href="components/SecurityWorkspace.css">
 <link rel="stylesheet" href="styles/skills.css">
 <link rel="stylesheet" href="styles/bots.css">
 <link rel="stylesheet" href="styles/refinements.css">
@@ -617,6 +618,7 @@
           <div class="settings-home-grid">
             <button type="button" class="nav-btn" data-view="bots"><svg class="ui-icon" aria-hidden="true"><use href="#ui-bot-team"/></svg><span data-i18n="hub.bots">Bot 团队</span></button>
             <button class="nav-btn" data-view="skills"><svg class="ui-icon" aria-hidden="true"><use href="#ui-puzzle"/></svg><span data-i18n="nav.skills">技能</span></button>
+            <button type="button" class="nav-btn" data-view="security-workspace"><svg class="ui-icon" aria-hidden="true"><use href="#ui-lock"/></svg><span>安全工作台</span></button>
             <button class="nav-btn nav-btn-scheduled" data-view="scheduled"><svg class="ui-icon" aria-hidden="true"><use href="#ui-clock"/></svg><span data-i18n="nav.scheduled">定时任务</span><b class="nav-task-badge" id="navScheduledBadge" hidden>0</b></button>
             <button class="nav-btn nav-btn-token-usage" data-view="token-calculator">
         <svg class="ui-icon nav-token-usage-icon" aria-hidden="true"><use href="#ui-insights"/></svg>
@@ -645,6 +647,104 @@
       </button>
           </div>
         </section>
+      </div>
+    </section>
+    <section class="view" id="view-security-workspace" aria-labelledby="securityWorkspaceTitle">
+      <div class="security-page">
+        <header class="security-head">
+          <div>
+            <h1 id="securityWorkspaceTitle">安全工作台</h1>
+            <p>ARTEX 原生集成：公司 scope、资产图与覆盖率、Finding/PoC/复测、流量录制与代理、审批、LLM 池、任务计划、执行时间线与渗透报告。主动操作仍由授权范围、速率与次数上限约束。</p>
+          </div>
+          <div class="security-actions">
+            <button type="button" id="securityRefresh">刷新</button>
+            <button type="button" id="securityProxyToggle">启动代理</button>
+            <button type="button" id="securityReport">生成渗透报告</button>
+          </div>
+        </header>
+        <div id="securityBanner" class="security-banner" hidden></div>
+        <div id="securityEmpty" class="security-empty" hidden>先打开或选择一个对话，再查看安全工作台。</div>
+        <div id="securityWorkspaceBody" class="security-grid" hidden>
+          <section class="security-card">
+            <h2>授权范围与公司 scope</h2>
+            <pre id="securityScopeState" class="security-report"></pre>
+            <div class="security-form">
+              <label>公司<input id="securityCompany" type="text" maxlength="120" placeholder="公司名称"></label>
+              <label>授权说明<textarea id="securityStatement" rows="2" placeholder="说明授权来源与范围；只测试你拥有或获得书面授权的目标"></textarea></label>
+              <label>目标（每行一个：主机名 / IPv4 / CIDR / URL）<textarea id="securityTargets" rows="2"></textarea></label>
+              <label>能力
+                <select id="securityCapabilities" multiple size="5">
+                  <option value="scan" selected>scan</option>
+                  <option value="web" selected>web</option>
+                  <option value="brute">brute</option>
+                  <option value="exploit">exploit</option>
+                  <option value="defense" selected>defense</option>
+                </select>
+              </label>
+              <button type="button" id="securitySaveScope">保存 scope</button>
+            </div>
+          </section>
+          <section class="security-card">
+            <h2>资产与覆盖率</h2>
+            <div id="securityCoverageStats" class="security-stats"></div>
+            <div id="securityCoverageTable"></div>
+          </section>
+          <section class="security-card">
+            <h2>漏洞发现 / PoC / 复测</h2>
+            <div id="securityFindingsTable"></div>
+            <div class="security-form">
+              <label>新发现标题<input id="securityFindingTitle" type="text" maxlength="200"></label>
+              <div class="security-row">
+                <label>严重等级
+                  <select id="securityFindingSeverity">
+                    <option value="critical">critical</option>
+                    <option value="high">high</option>
+                    <option value="medium" selected>medium</option>
+                    <option value="low">low</option>
+                    <option value="info">info</option>
+                  </select>
+                </label>
+                <label>目标<input id="securityFindingTarget" type="text" placeholder="资产 / URL"></label>
+              </div>
+              <label>PoC / 复现说明<textarea id="securityFindingPoc" rows="3" placeholder="只写复现步骤，不要写口令或密钥"></textarea></label>
+              <button type="button" id="securityCreateFinding">记录发现</button>
+              <div class="security-row">
+                <label>复测 finding<select id="securityRetestFinding"></select></label>
+                <label>结果
+                  <select id="securityRetestResult">
+                    <option value="passed">passed</option>
+                    <option value="failed">failed</option>
+                    <option value="inconclusive" selected>inconclusive</option>
+                  </select>
+                </label>
+              </div>
+              <label>复测证据<input id="securityRetestEvidence" type="text" placeholder="例如：响应已编码，未再反射"></label>
+              <button type="button" id="securityRecordRetest">记录复测</button>
+            </div>
+          </section>
+          <section class="security-card">
+            <h2>任务计划</h2>
+            <div id="securityPlan"></div>
+          </section>
+          <section class="security-card">
+            <h2>执行时间线</h2>
+            <div id="securityTimeline"></div>
+          </section>
+          <section class="security-card">
+            <h2>流量记录</h2>
+            <div id="securityTraffic"></div>
+          </section>
+          <section class="security-card">
+            <h2>健康 / LLM 池 / 审批</h2>
+            <div id="securityHealth" class="security-stats"></div>
+            <div id="securityPool"></div>
+            <div id="securityApprovals"></div>
+          </section>
+          <section class="security-card">
+            <h2>渗透测试报告</h2>
+            <pre id="securityReportOutput" class="security-report"></pre>
+          </section>
+        </div>
       </div>
     </section>
     <div class="view" id="view-mcp">
@@ -1716,6 +1816,7 @@ version: 1.0.0
 <script src="services/DataCard.js"></script>
 <script src="services/DocumentEditor.js"></script>
 <script src="services/BotsView.js"></script>
+<script src="services/SecurityWorkspaceView.js"></script>
 <script src="app.js"></script>
 <script src="services/WorkbenchShell.js"></script>
 <script src="services/WindowChrome.js"></script>

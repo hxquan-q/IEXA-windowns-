@@ -818,6 +818,7 @@ const VIEW_REFRESH = {
   }),
   sync: () => loadMobileBridge(),
   doc: () => window.IexaDoc?.init(),
+  'security-workspace': () => window.IexaSecurityWorkspace?.init(),
 };
 
 document.querySelectorAll('.nav-btn').forEach((btn) => {

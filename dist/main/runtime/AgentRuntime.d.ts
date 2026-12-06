@@ -8,6 +8,8 @@ import { QuestionResolver } from './QuestionBroker';
 import { Trace } from '../observability/Trace';
 import { CostTracker } from '../observability/CostTracker';
 import { SubAgentManager, SubAgentSummary } from './SubAgentManager';
+import { TaskPlanStore } from '../agent/TaskPlanStore';
+import type { PostgresUsageStore } from '../persistence/PostgresUsageStore';
 import { HookSpec } from './HookRunner';
 import type { BotStore } from '../bots/BotStore';
 import type { TaskScheduler } from '../tasks/Scheduler';
@@ -16,8 +18,14 @@ import type { JobBridge } from './ToolRuntime';
 export interface AgentRuntimeConfig extends Omit<AgentLoopConfig, 'toolRuntime' | 'sessionId' | 'getAbortSignal'> {
     allowedToolNames?: string[];
     sessionId: string;
+    evidenceRootSessionId?: string;
     auditDir?: string;
     traceDir?: string;
+    planDir?: string;
+    securityDir?: string;
+    usageStore?: PostgresUsageStore;
+    approvals?: () => unknown;
+    taskPlan?: TaskPlanStore;
     permissionResolver?: PermissionResolver;
     permissionMode?: PermissionMode;
     budget?: ConstructorParameters<typeof BudgetManager>[0];
@@ -66,6 +74,8 @@ export declare class AgentRuntime {
     private state;
     private activeRun;
     private readonly subAgents?;
+    private readonly plan?;
+    private readonly subAgentStatuses;
     private permissionMode;
     constructor(config: AgentRuntimeConfig);
     initialize(): Promise<void>;
@@ -104,6 +114,14 @@ export declare class AgentRuntime {
      */
     workspaceRoot(): string;
     getSubAgents(): SubAgentManager | undefined;
+    getTaskPlan(): TaskPlanStore | undefined;
+    getSecurityWorkspace(): import('../securityops/SecurityWorkspace').SecurityWorkspace | undefined;
+    /** Release or block a task when its child reaches a terminal state. */
+    private reconcilePlan;
+    /** Record spawn/terminal transitions once; streaming deltas reuse the same status. */
+    private recordAgentChange;
+    /** Task transitions join the root evidence chain so the timeline is one proof. */
+    private recordTaskChange;
     hasBackgroundWork(): boolean;
     contextSnapshot(): string;
     reset(): void;

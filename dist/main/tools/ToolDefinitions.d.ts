@@ -10,6 +10,9 @@ export interface ToolSurfaceOptions {
     goal?: boolean;
     bots?: boolean;
     scheduledTasks?: boolean;
+    taskPlan?: boolean;
+    security?: boolean;
+    securityWorkspace?: boolean;
 }
 export declare function makeAgentTools(memoryEnabled?: boolean, surface?: ToolSurfaceOptions): AgentToolDefinition[];
 export declare function sessionToolDefinitions(surface?: ToolSurfaceOptions): AgentToolDefinition[];

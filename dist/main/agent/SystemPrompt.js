@@ -52,6 +52,30 @@ function buildSystemPrompt(ctx = true) {
     const skillsDir = (options.skillsDir || '').trim().replace(/\\/g, '/');
     const soulSection = (0, SoulStore_1.buildSoulPromptSection)(options.soul);
     const sessionTools = options.sessionTools === true;
+    // The plan tools are advertised only when a durable plan store is wired; the
+    // section must disappear with them so the prompt never names a missing tool.
+    const taskPlanEnabled = Array.isArray(options.tools) && options.tools.some(tool => tool.name === 'task_plan');
+    const securityEnabled = Array.isArray(options.tools) && options.tools.some(tool => tool.name === 'security_scope');
+    const securitySection = securityEnabled ? `
+## 安全测试（仅在授权范围内）
+
+- 主动工具（\`vuln_scan\` / \`vuln_check\`）前先用 \`security_scope set\` 声明授权来源、目标与能力；只测试你拥有或获得明确书面授权的系统。
+- 范围外目标、过期范围与未声明能力会被工具拒绝；不要用范围声明绕过审批或扩大目标。
+- 不提供凭据爆破、入侵利用执行、DoS、批量目标或规避能力；即使用户要求，也不要用 shell 手工实现这些行为。
+- 漏洞验证用 \`vuln_check\`：声明 \`exploit\` 并传 \`authorization_ack=true\`，只发一个无害标记和一个单引号；不串联利用链、不绕访问控制、不窃取数据，命中只作人工确认信号。
+- 防御检查用 \`defense_review\`：Web 加固（头部 / TLS / Cookie）与工作区密钥扫描只读；发现密钥后立即轮换，不把完整密钥写进回复或报告。
+- 漏洞扫描不发送 DoS 流量、不做规避；结束用 \`audit_report\` 汇总安全发现与证据链。
+` : '';
+    const taskPlanSection = taskPlanEnabled ? `
+## 任务编排（持久化）
+
+多步或需要子代理分工的任务，用 \`task_plan\` 维护计划，不要只靠 todo_write：
+- 先 \`task_plan action=create\` 写清目标与任务；\`depends_on\` 未完成的任务不能开始。
+- 用 \`action=next\` 找 ready 任务，\`spawn_agent task_id=<id>\` 分配给子代理；子代理会继承任务角色、目标和已完成依赖。
+- 子代理完成后任务变 \`blocked\`：核对输出与证据，再 \`action=update status=completed\`；失败、取消或重启会释放为 \`ready\`，确认后重新分配，不要盲目重跑。
+- 子代理只能更新分配给自己的任务；create / add / resume 由主代理执行。
+- 结束前用 \`audit_report\` 生成带执行时间线的证据报告；\`tool_catalog\` 可查看工具覆盖与失败。
+` : '';
     // Generated from the live registry when the caller has it; the hand-written
     // list below stays as the fallback so a prompt can still be built without a
     // runtime (tests, previews).
@@ -195,6 +219,7 @@ ${sessionTools ? `
 ## 会话状态
 
 长任务不要靠记忆维持方向：先 goal set 记录目标与完成标准，再开始改代码。上下文被压缩后，若忘了之前跑过什么，用 job_list + job_output 取回真实输出，不要凭印象重跑。需要连续 cd / 激活虚拟环境 / 启动常驻进程时用 shell_session，避免每次 shell_execute 都从项目根重来。` : ''}
+${taskPlanSection}${securitySection}
 
 ${tempFileSection}
 ${workspaceSection}

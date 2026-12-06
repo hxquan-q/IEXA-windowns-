@@ -1,0 +1,1 @@
+{"version":3,"file":"SubAgentRoles.d.ts","sourceRoot":"","sources":["../../../src/main/agent/SubAgentRoles.ts"],"names":[],"mappings":"AASA,eAAO,MAAM,eAAe,4FAA6F,CAAC;AAC1H,MAAM,MAAM,YAAY,GAAG,CAAC,OAAO,eAAe,CAAC,CAAC,MAAM,CAAC,CAAC;AAE5D,eAAO,MAAM,iBAAiB,EAAE,MAAM,CAAC,MAAM,EAAE,MAAM,CAQpD,CAAC;AAEF,wBAAgB,cAAc,CAAC,KAAK,EAAE,OAAO,GAAG,KAAK,IAAI,YAAY,CAEpE"}

@@ -46,6 +46,12 @@ const DesktopHelperLifetime_1 = require("./tools/desktop/DesktopHelperLifetime")
 const DesktopControlScheduler_1 = require("./tools/desktop/DesktopControlScheduler");
 const NativeIsolatedWorkspace_1 = require("./tools/desktop/NativeIsolatedWorkspace");
 const SubAgentManager_1 = require("./runtime/SubAgentManager");
+const TaskPlanStore_1 = require("./agent/TaskPlanStore");
+const FindingsStore_1 = require("./context/FindingsStore");
+const EvidenceStore_1 = require("./context/EvidenceStore");
+const SecurityWorkspace_1 = require("./securityops/SecurityWorkspace");
+const LlmPool_1 = require("./providers/LlmPool");
+const PostgresUsageStore_1 = require("./persistence/PostgresUsageStore");
 const ShellSessionTools_1 = require("./tools/ShellSessionTools");
 const GoalStore_1 = require("./agent/GoalStore");
 const AppearanceSchema_1 = require("./appearance/AppearanceSchema");
@@ -1313,7 +1319,13 @@ function loadTokenUsage() {
     catch { /* ignore corrupt statistics */ }
     return [];
 }
+const usageStore = new PostgresUsageStore_1.PostgresUsageStore();
 function recordTokenUsage(profile, usage) {
+    // Optional PostgreSQL write-behind; the local ledger below stays authoritative
+    // and a database outage never fails a conversation.
+    if (usageStore.configured())
+        void usageStore.record({ sessionId: 'server', profileId: profile.id, provider: profile.provider, model: profile.model,
+            inputTokens: Math.max(0, Number(usage.inputTokens) || 0), outputTokens: Math.max(0, Number(usage.outputTokens) || 0), requests: 1 });
     const key = `${profile.provider}:${profile.model}:${profile.id}`;
     const records = loadTokenUsage();
     let record = records.find((item) => item.key === key || (!item.profileId && item.key === `${profile.provider}:${profile.model}`));
@@ -1568,6 +1580,21 @@ function cancelLiveJobs(sessionId, settled = true) {
     if (changed)
         saveJobs(jobs);
 }
+/** Live workspace when the session is open; the same durable stores otherwise. */
+function securityWorkspaceFor(sessionId) {
+    const live = agentCache.get(sessionId)?.getSecurityWorkspace();
+    if (live)
+        return live;
+    const directory = path.join(WORKSPACE_DIR, '.iexa-security');
+    return new SecurityWorkspace_1.SecurityWorkspace({
+        rootSessionId: sessionId, directory, workspaceDir: WORKSPACE_DIR,
+        findings: new FindingsStore_1.FindingsStore(path.join(directory, 'findings')),
+        evidence: new EvidenceStore_1.EvidenceStore(path.join(WORKSPACE_DIR, '.iexa-artifacts', 'evidence')),
+        taskPlan: () => TaskPlanStore_1.TaskPlanStore.read(path.join(WORKSPACE_DIR, '.iexa-plans'), sessionId) || undefined,
+        approvals: () => permissionBroker.list(sessionId).map(item => ({ id: item.id, tool: item.request.tool.name, createdAt: item.createdAt, expiresAt: item.expiresAt })),
+        usageStore,
+    });
+}
 function getOrCreateAgent(sessionId, expectedNatural) {
     if (pendingAgentInvalidation.has(sessionId) && agentCache.get(sessionId)?.hasBackgroundWork())
         throw new HttpServer_1.HttpError(409, '模型配置已变更，请先等待或关闭仍在运行的子代理。');
@@ -1699,6 +1726,10 @@ function getOrCreateAgent(sessionId, expectedNatural) {
     };
     agent = new AgentRuntime_1.AgentRuntime({ ...config, sessionId,
         subAgentDir: path.join(WORKSPACE_DIR, '.iexa-subagents'),
+        planDir: naturalSession ? undefined : path.join(WORKSPACE_DIR, '.iexa-plans'),
+        securityDir: naturalSession ? undefined : path.join(WORKSPACE_DIR, '.iexa-security'),
+        usageStore,
+        approvals: () => permissionBroker.list(sessionId).map(item => ({ id: item.id, tool: item.request.tool.name, createdAt: item.createdAt, expiresAt: item.expiresAt })),
         onSubAgentChange: (agent) => broadcastSessionEvent('subagent_changed', { sessionId, agent }),
         onSubAgentUsage: (usage) => recordTokenUsage(profile, usage), auditDir: path.join(WORKSPACE_DIR, '.iexa-audit'), traceDir: TRACES_DIR, hooks: () => (0, HookRunner_1.loadHookSpecs)(WORKSPACE_DIR) });
     if (agentCache.size >= 32) {
@@ -3397,6 +3428,118 @@ function createServer(auth) {
                 (0, HttpServer_1.jsonReply)(res, 200, { session });
                 return;
             }
+        }
+        // Root-session scoped task plan. A live runtime owns the in-memory copy;
+        // otherwise the same file is read so restarts keep the plan inspectable.
+        // Security workspace: native scope/graph/findings/traffic/proxy/report UI
+        // reads the durable stores; mutations still pass the runtime scope gates.
+        if (url.pathname === '/api/security/overview' && req.method === 'GET') {
+            const sessionId = url.searchParams.get('sessionId') || '';
+            if (!loadSessionStore().sessions.some(session => session.id === sessionId)) {
+                (0, HttpServer_1.jsonReply)(res, 404, { error: '会话不存在' });
+                return;
+            }
+            try {
+                (0, HttpServer_1.jsonReply)(res, 200, await securityWorkspaceFor(sessionId).overview(sessionId));
+            }
+            catch (error) {
+                (0, HttpServer_1.jsonReply)(res, 409, { error: error.message });
+            }
+            return;
+        }
+        if (url.pathname === '/api/security/report' && req.method === 'POST') {
+            if (mobileDevice && mobileDevice.capability !== 'full') {
+                (0, HttpServer_1.jsonReply)(res, 403, { error: '当前设备权限仅允许查看' });
+                return;
+            }
+            const body = JSON.parse(await (0, HttpServer_1.readBody)(req) || '{}');
+            const sessionId = String(body.sessionId || url.searchParams.get('sessionId') || '');
+            if (!loadSessionStore().sessions.some(session => session.id === sessionId)) {
+                (0, HttpServer_1.jsonReply)(res, 404, { error: '会话不存在' });
+                return;
+            }
+            const result = await securityWorkspaceFor(sessionId).pentestReport(sessionId);
+            (0, HttpServer_1.jsonReply)(res, result.success ? 200 : 400, result);
+            return;
+        }
+        if (url.pathname === '/api/security/scope' && req.method === 'POST') {
+            if (mobileDevice && mobileDevice.capability !== 'full') {
+                (0, HttpServer_1.jsonReply)(res, 403, { error: '当前设备权限仅允许查看' });
+                return;
+            }
+            const body = JSON.parse(await (0, HttpServer_1.readBody)(req) || '{}');
+            const sessionId = String(body.sessionId || '');
+            if (!loadSessionStore().sessions.some(session => session.id === sessionId)) {
+                (0, HttpServer_1.jsonReply)(res, 404, { error: '会话不存在' });
+                return;
+            }
+            const result = securityWorkspaceFor(sessionId).companyScope({ ...body, action: body.action || 'set' }, sessionId);
+            (0, HttpServer_1.jsonReply)(res, result.success ? 200 : 400, result);
+            return;
+        }
+        if (url.pathname === '/api/security/finding' && req.method === 'POST') {
+            if (mobileDevice && mobileDevice.capability !== 'full') {
+                (0, HttpServer_1.jsonReply)(res, 403, { error: '当前设备权限仅允许查看' });
+                return;
+            }
+            const body = JSON.parse(await (0, HttpServer_1.readBody)(req) || '{}');
+            const sessionId = String(body.sessionId || '');
+            if (!loadSessionStore().sessions.some(session => session.id === sessionId)) {
+                (0, HttpServer_1.jsonReply)(res, 404, { error: '会话不存在' });
+                return;
+            }
+            const result = await securityWorkspaceFor(sessionId).findingsTool({ ...body, action: body.action || 'create' }, sessionId);
+            (0, HttpServer_1.jsonReply)(res, result.success ? 200 : 400, result);
+            return;
+        }
+        if (url.pathname === '/api/security/proxy' && req.method === 'POST') {
+            if (mobileDevice && mobileDevice.capability !== 'full') {
+                (0, HttpServer_1.jsonReply)(res, 403, { error: '当前设备权限仅允许查看' });
+                return;
+            }
+            const body = JSON.parse(await (0, HttpServer_1.readBody)(req) || '{}');
+            const sessionId = String(body.sessionId || '');
+            if (!loadSessionStore().sessions.some(session => session.id === sessionId)) {
+                (0, HttpServer_1.jsonReply)(res, 404, { error: '会话不存在' });
+                return;
+            }
+            const result = await securityWorkspaceFor(sessionId).proxyTool({ action: body.action || 'status' }, sessionId);
+            (0, HttpServer_1.jsonReply)(res, result.success ? 200 : 400, result);
+            return;
+        }
+        if (url.pathname === '/api/health' && req.method === 'GET') {
+            const pool = new LlmPool_1.LlmPool(path.join(WORKSPACE_DIR, '.iexa-security', 'llm-pool.json'));
+            let workspaceWritable = true;
+            try {
+                fs.accessSync(WORKSPACE_DIR, fs.constants.W_OK);
+            }
+            catch {
+                workspaceWritable = false;
+            }
+            (0, HttpServer_1.jsonReply)(res, 200, {
+                status: workspaceWritable ? 'ok' : 'degraded', uptimeSeconds: Math.round(process.uptime()),
+                memoryMb: Math.round(process.memoryUsage().rss / 1_048_576), workspaceWritable,
+                usageBackend: usageStore.configured() ? 'postgres' : 'local', activeSessions: agentCache.size,
+                llmPool: pool.list().map(member => ({ profileId: member.profileId, health: member.health, failures: member.failures })),
+                timestamp: new Date().toISOString(),
+            });
+            return;
+        }
+        if (url.pathname === '/api/task-plan' && req.method === 'GET') {
+            const sessionId = url.searchParams.get('sessionId') || '';
+            if (!loadSessionStore().sessions.some(session => session.id === sessionId)) {
+                (0, HttpServer_1.jsonReply)(res, 404, { error: '会话不存在' });
+                return;
+            }
+            try {
+                const live = agentCache.get(sessionId)?.getTaskPlan();
+                const plan = live ? live.get() : TaskPlanStore_1.TaskPlanStore.read(path.join(WORKSPACE_DIR, '.iexa-plans'), sessionId);
+                (0, HttpServer_1.jsonReply)(res, 200, { plan: plan || null });
+            }
+            catch (error) {
+                (0, HttpServer_1.jsonReply)(res, 409, { error: error.message });
+            }
+            return;
         }
         // Root-session scoped sub-agent records and control. Main request auth runs above.
         if (url.pathname === '/api/subagents' || url.pathname.startsWith('/api/subagents/')) {

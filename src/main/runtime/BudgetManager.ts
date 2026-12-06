@@ -28,7 +28,7 @@ export class BudgetManager {
     this.state = this.createState();
   }
   reset(): void { this.state = this.createState(); }
-  beginTurn(): void { this.ensureRuntime(); if (++this.state.turns > this.state.maxTurns) throw new IexaError('BUDGET_TURNS', 'RUNTIME', '已达到本次任务的最大执行轮数。'); }
+  beginTurn(settlement = false): void { this.ensureRuntime(); if (++this.state.turns > this.state.maxTurns && !settlement) throw new IexaError('BUDGET_TURNS', 'RUNTIME', '已达到本次任务的最大执行轮数。'); }
   recordTool(): void { this.ensureRuntime(); if (++this.state.toolCalls > this.state.maxToolCalls) throw new IexaError('BUDGET_TOOLS', 'RUNTIME', '已达到本次任务的最大工具调用数。'); }
   recordInputTokens(tokens: number): void {
     if (!Number.isSafeInteger(tokens) || tokens < 0) throw new IexaError('BUDGET_INPUT', 'CONFIG', 'Input token count must be a nonnegative safe integer.');

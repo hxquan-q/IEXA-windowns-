@@ -6,6 +6,8 @@ export interface ToolExecutionContext { signal: AbortSignal; sessionId: string; 
 export interface ToolDefinition extends AgentToolDefinition {
   risk: ToolRisk; parallelSafe: boolean; cancellable: boolean; requiresApproval: boolean;
   timeoutMs?: number; filesystemAccess?: boolean; networkAccess?: boolean;
+  /** Input-aware concurrency check. Throwing is treated as unsafe by the runtime. */
+  parallelSafeFor?: (args: Record<string, unknown>) => boolean;
   execute: (args: Record<string, unknown>, context: ToolExecutionContext) => Promise<ToolExecutionResult>;
 }
 

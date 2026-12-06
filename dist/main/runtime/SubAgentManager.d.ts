@@ -36,6 +36,7 @@ export interface SubAgentRecord {
     model: string;
     workspaceDir: string;
     isolation: 'shared';
+    role?: string;
     messages: ChildMessage[];
     output: string;
     error?: string;
@@ -72,8 +73,24 @@ export interface SubAgentOptions {
         inputTokens: number;
         outputTokens: number;
     }) => void;
+    /** Persistent task plan shared by the ownership tree. */
+    plan?: TaskPlanBridge;
     maxAgents?: number;
     maxDepth?: number;
+}
+/** Task-plan operations a spawned child needs before it starts. */
+export interface TaskPlanBridge {
+    /** Concrete task + dependency context, or null when the id is unknown. */
+    taskForAgent(id: string): {
+        id: string;
+        title: string;
+        objective: string;
+        role: string;
+        status: string;
+        dependencyNotes: string[];
+    } | null;
+    /** Bind the created child to the task and mark it in progress. */
+    bindTask(id: string, agentId: string, actor: string): unknown;
 }
 /** One ownership tree per root session. No external execution resumes on load. */
 export declare class SubAgentManager {
@@ -100,7 +117,9 @@ export declare class SubAgentManager {
     private requireOpenParent;
     private requireWritable;
     private canOpen;
-    spawn(owner: string, message: string, forkContext?: boolean, nickname?: string): SubAgentSummary;
+    spawn(owner: string, message: string, forkContext?: boolean, nickname?: string, role?: string, taskId?: string): SubAgentSummary;
+    /** Validate a task id for spawn/orchestrate without mutating the plan. */
+    private taskAssignment;
     send(owner: string, id: string, message: string, interrupt?: boolean): {
         id: string;
         queued: boolean;

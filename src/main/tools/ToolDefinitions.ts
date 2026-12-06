@@ -4,13 +4,49 @@
 // =============================================================================
 
 import { AgentToolDefinition } from '../providers/types';
+import { SUB_AGENT_ROLES } from '../agent/SubAgentRoles';
 
 /**
  * Optional tool families. They are only advertised when the server can actually
  * back them (a terminal manager, the job audit trail, the goal store), so a
  * provider never receives a tool the runtime cannot execute.
  */
-export interface ToolSurfaceOptions { shellSession?: boolean; jobs?: boolean; goal?: boolean; bots?: boolean; scheduledTasks?: boolean; }
+export interface ToolSurfaceOptions { shellSession?: boolean; jobs?: boolean; goal?: boolean; bots?: boolean; scheduledTasks?: boolean; taskPlan?: boolean; security?: boolean; securityWorkspace?: boolean; }
+
+const TASK_PLAN_TOOL: AgentToolDefinition = {
+  name: 'task_plan',
+  description:
+    'Persistent, dependency-aware task plan for this conversation. It survives compaction and restarts, unlike todo_write. create builds or replaces a plan; add appends bounded tasks; next returns ready tasks with completed dependency context; update moves a task through pending/ready/in_progress/blocked/completed/failed/cancelled (dependencies must be completed first); resume reopens an interrupted, blocked, failed or cancelled task; list shows progress. Spawn a child with spawn_agent task_id to run a ready task: it inherits the task role, objective and dependency notes, and the task becomes in_progress bound to that child. Only the root agent may create, add or resume; a child may update only its own assigned task.',
+  parameters: {
+    tool_title: { type: 'string', description: "A concise summary (e.g. 'Plan the release tasks')." },
+    action: { type: 'string', description: 'Plan operation.', enumValues: ['create', 'add', 'update', 'resume', 'next', 'list'] },
+    title: { type: 'string', description: 'Plan title (action=create).' },
+    objective: { type: 'string', description: 'Plan objective (action=create); task objective for a task item.' },
+    tasks: {
+      type: 'array',
+      description: 'Tasks for create/add (max 64 in the plan). Each item needs a title; key, objective, role and depends_on are optional. depends_on references existing task ids or sibling keys.',
+      items: {
+        type: 'object',
+        description: 'One planned task.',
+        properties: {
+          key: { type: 'string', description: 'Stable task id (1–40 lowercase letters, digits, _ or -). Generated as t1, t2, … when omitted; depends_on can reference it.' },
+          title: { type: 'string', description: 'Short imperative task title.' },
+          objective: { type: 'string', description: 'What done looks like; defaults to the title.' },
+          role: { type: 'string', description: 'Sub-agent role template.', enumValues: [...SUB_AGENT_ROLES] },
+          depends_on: { type: 'array', description: 'Task ids/keys that must be completed first.', items: { type: 'string', description: 'Task id or sibling key.' } },
+        },
+        required: ['title'],
+      },
+    },
+    replace: { type: 'boolean', description: 'For action=create, replace an existing plan. Without it a non-empty plan is never silently discarded.' },
+    task_id: { type: 'string', description: 'Task id for update/resume.' },
+    status: { type: 'string', description: 'New status for action=update. interrupted is produced only by restart recovery.', enumValues: ['pending', 'ready', 'in_progress', 'blocked', 'completed', 'failed', 'cancelled'] },
+    note: { type: 'string', description: 'Short result or progress note; resume also accepts a reason.' },
+    limit: { type: 'integer', minimum: 1, maximum: 10, description: 'Maximum ready tasks returned by action=next (default 3).' },
+  },
+  required: ['tool_title', 'action'],
+  propertyOrdering: ['tool_title', 'action', 'title', 'objective', 'tasks', 'replace', 'task_id', 'status', 'note', 'limit'],
+};
 
 export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfaceOptions = {}): AgentToolDefinition[] {
   const tools: AgentToolDefinition[] = [
@@ -122,6 +158,7 @@ export function makeAgentTools(memoryEnabled: boolean = true, surface: ToolSurfa
       required: ['todos'],
       propertyOrdering: ['todos'],
     },
+    ...(surface.taskPlan ? [TASK_PLAN_TOOL] : []),
     {
       name: 'ask_user',
       description:
@@ -466,6 +503,26 @@ export function sessionToolDefinitions(surface: ToolSurfaceOptions = {}): AgentT
       required: ['tool_title', 'job_id'],
       propertyOrdering: ['tool_title', 'job_id', 'offset', 'max_length'],
     });
+    tools.push({
+      name: 'audit_report',
+      description:
+        'Generate a Markdown audit report for this conversation from the tamper-evident evidence chain. The report lists each tool execution, status, duration and SHA256 output digest, then verifies the chain. Use it at the end of multi-step or security-review work; full outputs stay in job_output/artifacts rather than being copied into the report.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Export audit report')." },
+      },
+      required: ['tool_title'],
+      propertyOrdering: ['tool_title'],
+    });
+    tools.push({
+      name: 'tool_catalog',
+      description:
+        'List every tool available this turn with risk, executions, failures and last use from the tamper-evident evidence chain. Use it to choose tools deliberately and to spot failing or never-exercised tools before claiming the work is verified. Counts cover this conversation (including delegated agents), not the whole installation.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Inspect tool coverage')." },
+      },
+      required: ['tool_title'],
+      propertyOrdering: ['tool_title'],
+    });
   }
   if (surface.goal) {
     tools.push({
@@ -482,6 +539,231 @@ export function sessionToolDefinitions(surface: ToolSurfaceOptions = {}): AgentT
       },
       required: ['tool_title', 'action'],
       propertyOrdering: ['tool_title', 'action', 'objective', 'done_when', 'status', 'note'],
+    });
+  }
+  if (surface.security) {
+    tools.push({
+      name: 'security_scope',
+      description:
+        'Declare the authorized engagement scope for this conversation before any active security tool. Only use it for systems you own or have explicit written permission to test. State the authorization source, list concrete targets (hostname, IPv4, CIDR or http(s) URL; no credentials in URLs), and enable only the capabilities you need. The scope expires, bounds requests per second, and is not an elevation of permission: out-of-scope targets are refused. Only the root agent may set or clear it; children inherit it.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Authorize staging scan')." },
+        action: { type: 'string', description: 'set declares or replaces the scope; show prints it; clear removes it.', enumValues: ['set', 'show', 'clear'] },
+        statement: { type: 'string', description: 'One sentence naming who authorized what (10–500 chars). Required for set.' },
+        targets: { type: 'array', description: '1–32 targets: hostname, IPv4, CIDR or http(s) URL. A leading * only as a subdomain wildcard (*.example.com).', items: { type: 'string', description: 'One authorized target.' } },
+        capabilities: { type: 'array', description: 'Allowed actions; defaults to scan/web/defense. exploit must be explicit.', items: { type: 'string', description: 'One allowed capability.', enumValues: ['scan', 'web', 'exploit', 'defense'] } },
+        max_requests_per_second: { type: 'integer', minimum: 1, maximum: 20, description: 'Rate cap for active requests (default 5).' },
+        expires_in_minutes: { type: 'integer', minimum: 1, maximum: 1440, description: 'Scope lifetime (default 120).' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'statement', 'targets', 'capabilities', 'max_requests_per_second', 'expires_in_minutes'],
+    });
+    tools.push({
+      name: 'vuln_scan',
+      description:
+        'Authorized, bounded vulnerability scan of one in-scope target. ports checks an explicit port list (max 100) with rate limiting; tls reads the public handshake, protocol and certificate; web reads response headers and a limited body for missing hardening. It sends no exploit payload and no denial-of-service traffic, never follows out-of-scope redirects, and records findings in the evidence chain. Declare security_scope first; for defensive posture use defense_review.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Scan staging ports')." },
+        mode: { type: 'string', description: 'Scan kind.', enumValues: ['ports', 'tls', 'web'] },
+        target: { type: 'string', description: 'In-scope hostname, IPv4 or http(s) URL.' },
+        ports: { type: 'array', description: 'Ports for mode=ports (max 100, default 80/443/22/445/3389/8080/8443).', items: { type: 'integer', minimum: 1, maximum: 65535, description: 'One port.' } },
+        timeout_ms: { type: 'integer', minimum: 100, maximum: 10000, description: 'Per-connection/request timeout (default 1000 ms for ports, 5000–10000 for TLS).' },
+      },
+      required: ['tool_title', 'mode', 'target'],
+      propertyOrdering: ['tool_title', 'mode', 'target', 'ports', 'timeout_ms'],
+    });
+    tools.push({
+      name: 'vuln_check',
+      description:
+        'Authorized, bounded verification of one suspected injection point. Sends one harmless marker to check for unencoded reflection and one single quote against a baseline to detect a database error signature. It never chains a payload, bypasses access control, extracts data or follows redirects; a hit is a signal for manual confirmation. Requires security_scope with the exploit capability and an explicit authorization_ack; only use it on systems you are authorized to test.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Verify search parameter')." },
+        target: { type: 'string', description: 'In-scope http(s) URL that already contains the parameter.' },
+        parameter: { type: 'string', description: 'Existing query parameter name (letters, digits, _ . -).' },
+        probes: { type: 'array', description: '1–2 checks; defaults to both.', items: { type: 'string', description: 'One check.', enumValues: ['reflection', 'sql_error'] } },
+        authorization_ack: { type: 'boolean', description: 'Must be true: confirms explicit authorization for this verification.' },
+      },
+      required: ['tool_title', 'target', 'parameter', 'authorization_ack'],
+      propertyOrdering: ['tool_title', 'target', 'parameter', 'probes', 'authorization_ack'],
+    });
+    tools.push({
+      name: 'defense_review',
+      description:
+        'Read-only defensive review. mode=web checks an in-scope http(s) URL for hardening headers, Cookie flags, CORS and TLS posture; mode=workspace scans the workspace for exposed secrets, skipping dependencies and artifacts, and reports only file:line with redacted context. Neither mode changes the workspace or exfiltrates data; use security_scope first and rotate any real secret you find.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Review staging hardening')." },
+        mode: { type: 'string', description: 'Review kind.', enumValues: ['web', 'workspace'] },
+        target: { type: 'string', description: 'In-scope http(s) URL for mode=web.' },
+        max_files: { type: 'integer', minimum: 1, maximum: 2000, description: 'Workspace review file cap (default 1000).' },
+      },
+      required: ['tool_title', 'mode'],
+      propertyOrdering: ['tool_title', 'mode', 'target', 'max_files'],
+    });
+  }
+  if (surface.securityWorkspace) {
+    tools.push({
+      name: 'company_scope',
+      description:
+        'Set or inspect the company scope of this engagement. It names the company whose assets the tasks target; the security_scope authorization remains a separate, explicit declaration. Only the root agent may set or clear it.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Set company scope')." },
+        action: { type: 'string', description: 'set names the company; show prints scope and graph; clear removes authorization.', enumValues: ['set', 'show', 'clear'] },
+        company: { type: 'string', description: 'Company name (1–120 chars) for action=set.' },
+        statement: { type: 'string', description: 'Authorization sentence (10–500 chars); required when declaring or replacing the scope.' },
+        targets: { type: 'array', description: '1–32 authorized targets when declaring scope.', items: { type: 'string', description: 'Hostname, IPv4, CIDR or http(s) URL.' } },
+        capabilities: { type: 'array', description: 'Allowed capabilities; defaults to scan/web/defense.', items: { type: 'string', description: 'One capability.', enumValues: ['scan', 'web', 'exploit', 'defense'] } },
+        max_requests_per_second: { type: 'integer', minimum: 1, maximum: 20, description: 'Rate cap (default 5).' },
+        expires_in_minutes: { type: 'integer', minimum: 1, maximum: 1440, description: 'Scope lifetime (default 120).' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'company', 'statement', 'targets', 'capabilities', 'max_requests_per_second', 'expires_in_minutes'],
+    });
+    tools.push({
+      name: 'asset_graph',
+      description:
+        'Maintain the exploration / asset graph for this engagement: company → assets → services → findings/tasks. add registers an asset, link records a relation, task adds a planned task node, coverage reports tested assets and list prints the graph. Node identities merge on repeated discovery.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Add staging asset')." },
+        action: { type: 'string', description: 'Graph operation.', enumValues: ['add', 'link', 'task', 'coverage', 'list'] },
+        value: { type: 'string', description: 'Asset value (host, URL, CIDR or repository) for action=add.' },
+        kind: { type: 'string', description: 'Asset type (default host).' },
+        company: { type: 'string', description: 'Owning company; defaults to the active company scope.' },
+        from: { type: 'string', description: 'Source node label/id for action=link.' },
+        to: { type: 'string', description: 'Target node label/id for action=link.' },
+        relation: { type: 'string', description: 'Relation for action=link.', enumValues: ['owns', 'contains', 'tests', 'found', 'depends', 'notes'] },
+        title: { type: 'string', description: 'Task title for action=task.' },
+        status: { type: 'string', description: 'Task status for action=task.' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'value', 'kind', 'company', 'from', 'to', 'relation', 'title', 'status'],
+    });
+    tools.push({
+      name: 'coverage',
+      description:
+        'Report asset coverage: how many assets carry a test or finding relation in the asset graph, overall and per company. Read-only; it does not test anything itself.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Show asset coverage')." },
+        company: { type: 'string', description: 'Limit coverage to one company.' },
+      },
+      required: ['tool_title'],
+      propertyOrdering: ['tool_title', 'company'],
+    });
+    tools.push({
+      name: 'blackboard',
+      description:
+        'Shared, durable note board for the agent tree. Parent and child agents pass confirmed facts, decisions and task outcomes; it survives compaction and restarts. Children may write and read; only the root agent may clear it. Never put credentials or secrets on it.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Record confirmed auth flow')." },
+        action: { type: 'string', description: 'set appends an entry; list prints the board; clear empties it (root only).', enumValues: ['set', 'list', 'clear'] },
+        content: { type: 'string', description: 'Entry content (≤4000 chars) for action=set.' },
+        kind: { type: 'string', description: 'Entry kind.', enumValues: ['note', 'fact', 'decision', 'task', 'finding'] },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'content', 'kind'],
+    });
+    tools.push({
+      name: 'finding',
+      description:
+        'Record and track vulnerability findings with a PoC and a retest lifecycle. create stores severity/category/target/evidence and optional PoC, links the asset in the graph and returns a lifecycle id; retest records passed/failed/inconclusive and moves the finding to fixed/open/retesting; update changes status (accepted/false_positive/open); list prints current lifecycle records. Secrets and passwords must not be placed in evidence.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Record reflected XSS')." },
+        action: { type: 'string', description: 'Finding operation.', enumValues: ['create', 'update', 'retest', 'list'] },
+        severity: { type: 'string', description: 'Finding severity for create.', enumValues: ['critical', 'high', 'medium', 'low', 'info'] },
+        category: { type: 'string', description: 'Finding category (default web).' },
+        title: { type: 'string', description: 'Finding title (1–200 chars) for create.' },
+        target: { type: 'string', description: 'Affected asset/URL for create.' },
+        evidence: { type: 'string', description: 'Redacted evidence or retest note (≤2000 chars).' },
+        poc: { type: 'string', description: 'Reproduction steps for create (≤8000 chars); never include credentials.' },
+        status: { type: 'string', description: 'Lifecycle status for create/update.', enumValues: ['open', 'retesting', 'fixed', 'accepted', 'false_positive'] },
+        finding_id: { type: 'string', description: 'Lifecycle id from create/list for update/retest.' },
+        result: { type: 'string', description: 'Retest result.', enumValues: ['passed', 'failed', 'inconclusive'] },
+        asset_kind: { type: 'string', description: 'Asset type linked for create (default host).' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'severity', 'category', 'title', 'target', 'evidence', 'poc', 'status', 'finding_id', 'result', 'asset_kind'],
+    });
+    tools.push({
+      name: 'pentest_report',
+      description:
+        'Generate the native pentest report for this engagement: company scope, asset graph and coverage, findings with PoC and retests, the task plan, the execution timeline and the evidence/finding hash-chain verdict. Full outputs stay in the artifact and security stores; the report is an index with redacted evidence.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Generate pentest report')." },
+      },
+      required: ['tool_title'],
+      propertyOrdering: ['tool_title'],
+    });
+    tools.push({
+      name: 'traffic',
+      description:
+        'Inspect recorded pentest traffic (authorized scan, proxy and browser requests). Headers that identify a caller are redacted and bodies are truncated. action=get returns one record by id; action=list shows recent records.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Inspect login traffic')." },
+        action: { type: 'string', description: 'Traffic operation.', enumValues: ['list', 'get'] },
+        id: { type: 'string', description: 'Traffic record id for action=get.' },
+        limit: { type: 'integer', minimum: 1, maximum: 100, description: 'Rows for action=list (default 20).' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'id', 'limit'],
+    });
+    tools.push({
+      name: 'proxy',
+      description:
+        'Start, stop or inspect a loopback-only HTTP interception proxy for authorized web testing. It forwards plain HTTP and records redacted traffic; CONNECT is tunneled without forging certificates. Every request host must be in the declared security_scope, and only the root agent may start or stop it. It never changes the system proxy.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Start interception proxy')." },
+        action: { type: 'string', description: 'Proxy operation.', enumValues: ['start', 'stop', 'status'] },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action'],
+    });
+    tools.push({
+      name: 'scopesentry_sync',
+      description:
+        'Synchronize with a configured ScopeSentry instance: pull company scope and assets into the graph, or push finding identities back. The endpoint and token come only from IEXA_SCOPESENTRY_URL and IEXA_SCOPESENTRY_TOKEN (never stored, logged or returned); https is required except loopback. PoC, evidence text and credentials are not pushed.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Pull ScopeSentry scope')." },
+        action: { type: 'string', description: 'Sync direction.', enumValues: ['pull', 'push'] },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action'],
+    });
+    tools.push({
+      name: 'llm_pool',
+      description:
+        'Inspect and maintain the LLM pool: list members with passive health (success/failure counts), add a profile, or explicitly mark health after a check. Selection never silently substitutes a different model.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Inspect LLM pool')." },
+        action: { type: 'string', description: 'Pool operation.', enumValues: ['list', 'add', 'mark'] },
+        profile_id: { type: 'string', description: 'Profile id for add/mark.' },
+        model: { type: 'string', description: 'Model name for add.' },
+        health: { type: 'string', description: 'Explicit health for mark.', enumValues: ['unknown', 'healthy', 'unhealthy'] },
+        note: { type: 'string', description: 'Short reason for mark.' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'profile_id', 'model', 'health', 'note'],
+    });
+    tools.push({
+      name: 'usage_db',
+      description:
+        'Report the optional PostgreSQL usage/quota backend. status says whether IEXA_DATABASE_URL is configured and the local ledger is authoritative; summary aggregates recorded token usage. The connection string is never returned or logged, and failures leave the local ledger untouched.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Show PostgreSQL usage')." },
+        action: { type: 'string', description: 'Usage operation.', enumValues: ['status', 'summary'] },
+        since: { type: 'integer', minimum: 0, description: 'Unix ms lower bound (default 30 days).' },
+        limit: { type: 'integer', minimum: 1, maximum: 1000, description: 'Maximum aggregate rows (default 100).' },
+      },
+      required: ['tool_title', 'action'],
+      propertyOrdering: ['tool_title', 'action', 'since', 'limit'],
+    });
+    tools.push({
+      name: 'health',
+      description:
+        'Show the security workspace health: company scope, asset/finding/traffic counts, interception proxy state, whether authorization is declared, the usage backend and LLM pool health. Read-only; probe externally only on targets you are authorized to inspect.',
+      parameters: {
+        tool_title: { type: 'string', description: "A concise summary (e.g. 'Check security health')." },
+      },
+      required: ['tool_title'],
+      propertyOrdering: ['tool_title'],
     });
   }
   if (surface.bots) {

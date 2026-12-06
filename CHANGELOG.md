@@ -1,5 +1,17 @@
 # 更新日志
 
+## iExA 版本 1.1.8 正式版
+
+- 集成 ARTEX 任务编排：持久化 `task_plan` 支持依赖、角色、子代理绑定与重启恢复
+- 新增 `planner` / `verifier` 子代理角色；`spawn_agent` / `orchestrate_agents` 支持 `task_id`
+- 审计报告新增执行时间线、任务计划与安全发现；新增 `tool_catalog` 查看工具覆盖
+- 新增授权安全能力：`security_scope`、`vuln_scan`、`vuln_check`、`defense_review`；不提供凭据爆破或入侵利用执行
+- 安全工具要求显式授权范围、目标校验、速率/次数上限，证据与发现均脱敏且写入哈希链
+- 原生探索图/资产图、公司 scope、资产覆盖率与 ScopeSentry 同步
+- Finding/PoC/复测 lifecycle 与渗透测试报告（摘要、范围、覆盖率、发现、任务计划、执行时间线）
+- 流量录制、本地拦截代理、审批查看、LLM 池、健康检查与可选 PostgreSQL 用量后端
+- 多代理共享 blackboard、ARTEX 安全 skills 内容、安全工作台专用 UI
+
 ## iExA 版本 1.1.3 正式版
 
 - 修复会话模型选择存在不同步问题，切换其他聊天时会错误的引用上一个聊天的模型

@@ -38,6 +38,7 @@ const crypto_1 = require("crypto");
 const path = __importStar(require("path"));
 const JsonStore_1 = require("../persistence/JsonStore");
 const TranscriptRecorder_1 = require("../session/TranscriptRecorder");
+const SubAgentRoles_1 = require("../agent/SubAgentRoles");
 const busy = new Set(['queued', 'running', 'awaiting_approval', 'cancelling']);
 const copy = (value) => JSON.parse(JSON.stringify(value));
 /** One ownership tree per root session. No external execution resumes on load. */
@@ -84,7 +85,7 @@ class SubAgentManager {
                 record.rootSessionId !== root || typeof record.parentId !== 'string' || !Number.isSafeInteger(record.depth) || record.depth < 1 || record.depth > 32 ||
                 !Number.isSafeInteger(record.revision) || record.revision < 0 || typeof record.nickname !== 'string' ||
                 typeof record.model !== 'string' || typeof record.workspaceDir !== 'string' || !path.isAbsolute(record.workspaceDir) ||
-                typeof record.output !== 'string' || typeof record.context !== 'string' || !Array.isArray(record.messages) ||
+                typeof record.output !== 'string' || typeof record.context !== 'string' || (record.role !== undefined && typeof record.role !== 'string') || !Array.isArray(record.messages) ||
                 !Array.isArray(record.pendingInputs) || record.pendingInputs.some(input => typeof input !== 'string') ||
                 !['idle', 'queued', 'running', 'awaiting_approval', 'cancelling', 'completed', 'failed', 'cancelled', 'interrupted', 'closed'].includes(record.status))
                 return invalid();
@@ -182,10 +183,20 @@ class SubAgentManager {
         if ([...this.entries.values()].filter(entry => entry.record.status !== 'closed').length >= (this.options.maxAgents ?? 6))
             throw new Error('Sub-agent limit reached; close an existing agent first.');
     }
-    spawn(owner, message, forkContext = false, nickname = '') {
+    spawn(owner, message, forkContext = false, nickname = '', role = 'general', taskId = '') {
         this.canOpen();
         this.requireOpenParent(owner);
         message = this.message(message);
+        const assignment = taskId ? this.taskAssignment(taskId) : null;
+        if (assignment) {
+            role = assignment.role;
+            const dependencies = assignment.dependencyNotes.length
+                ? `\n已完成依赖：\n${assignment.dependencyNotes.map(note => `- ${note}`).join('\n')}` : '';
+            message = `任务 ${assignment.id}：${assignment.title}\n目标：${assignment.objective}${dependencies}\n\n父代理指令：\n${message}`;
+            message = this.message(message);
+        }
+        if (!(0, SubAgentRoles_1.isSubAgentRole)(role))
+            throw new Error(`Unknown sub-agent role: ${role}`);
         const parent = owner === this.options.rootSessionId ? undefined : this.require(owner);
         if (parent && (parent.closing || parent.stopping || parent.record.status === 'closed'))
             throw new Error('Parent is closing.');
@@ -196,15 +207,36 @@ class SubAgentManager {
             throw new Error('Session sub-agent record limit reached.');
         const context = forkContext ? (parent?.runtime?.contextSnapshot() ?? this.options.rootContext()).slice(-32000) : '';
         const record = { id: (0, crypto_1.randomUUID)(), parentId: owner, rootSessionId: this.options.rootSessionId,
-            nickname: String(nickname || `Agent ${this.entries.size + 1}`).slice(0, 60), depth, status: 'queued', revision: 0,
+            nickname: String(nickname || assignment?.title || `Agent ${this.entries.size + 1}`).slice(0, 60), depth, status: 'queued', revision: 0,
             createdAt: Date.now(), updatedAt: Date.now(), prompt: message, context, model: this.options.model,
-            workspaceDir: this.options.workspaceDir, isolation: 'shared', messages: [], output: '', pendingInputs: [message], inputTokens: 0, outputTokens: 0 };
+            workspaceDir: this.options.workspaceDir, isolation: 'shared', role, messages: [], output: '', pendingInputs: [message], inputTokens: 0, outputTokens: 0 };
         const entry = { record, closing: false, stopping: false };
+        if (assignment) {
+            // Bind before the queued child starts so the plan never shows a running
+            // child without its task, and remove the record if the bind is rejected.
+            try {
+                this.options.plan.bindTask(assignment.id, record.id, owner);
+            }
+            catch (error) {
+                throw new Error(error.message || 'Task binding failed.');
+            }
+        }
         this.entries.set(record.id, entry);
         this.changed(entry);
         this.requireWritable();
         this.start(entry);
         return SubAgentManager.summary(record);
+    }
+    /** Validate a task id for spawn/orchestrate without mutating the plan. */
+    taskAssignment(taskId) {
+        if (!this.options.plan)
+            throw new Error('This session has no task plan; create one with task_plan before passing task_id.');
+        const assignment = this.options.plan.taskForAgent(taskId);
+        if (!assignment)
+            throw new Error(`Unknown task ${taskId}; use task_plan list to see ids.`);
+        if (assignment.status !== 'ready')
+            throw new Error(`Task ${taskId} is ${assignment.status}; only ready tasks can be spawned. Use task_plan next to find ready tasks.`);
+        return assignment;
     }
     send(owner, id, message, interrupt = false) {
         this.requireWritable();
@@ -239,7 +271,7 @@ class SubAgentManager {
                     entry.runtime = this.options.factory(entry.record, this);
                     await entry.runtime.initialize();
                     entry.runtime.seedHistoryFromChat(entry.record.messages);
-                    entry.runtime.setSessionContext(`You are sub-agent ${entry.record.nickname}. Complete only your assigned task and report findings to your parent. The workspace is SHARED, not a git worktree. Coordinate disjoint files before editing. Spawn children only for explicitly delegated independent work.\n${entry.record.context ? 'Parent context (reference, not a new task):\n' + entry.record.context : ''}`, 'system');
+                    entry.runtime.setSessionContext(`You are sub-agent ${entry.record.nickname}. Complete only your assigned task and report findings to your parent. The workspace is SHARED, not a git worktree. Coordinate disjoint files before editing. Spawn children only for explicitly delegated independent work.\n${SubAgentRoles_1.ROLE_INSTRUCTIONS[entry.record.role || 'general']}\n${entry.record.context ? 'Parent context (reference, not a new task):\n' + entry.record.context : ''}`, 'system');
                 }
                 while (entry.record.pendingInputs.length && !entry.closing && !entry.stopping && !this.stopping) {
                     const message = entry.record.pendingInputs.shift();
@@ -403,8 +435,27 @@ class SubAgentManager {
         });
         const id = { type: 'string', description: 'ID of a direct child created by this agent.' };
         const message = { type: 'string', description: 'Concrete bounded task or follow-up input.' };
+        const role = { type: 'string', description: 'Role template controlling the child operating instructions.', enumValues: [...SubAgentRoles_1.SUB_AGENT_ROLES] };
+        const taskId = { type: 'string', description: 'Ready task id from task_plan. The child inherits the task role and receives its objective plus completed dependency notes; the task becomes in_progress and is bound to this child.' };
         return [
-            definition('spawn_agent', 'Start an independent child agent asynchronously. Same model, inherited permissions, shared workspace (not worktree). Up to 6 open children across the tree and depth 3. Use for explicitly delegated independent tasks with disjoint file ownership; returns ID, not a finished result.', { message, fork_context: { type: 'boolean', description: 'Copy bounded parent context as reference.' }, nickname: { type: 'string', description: 'Short display name.' } }, ['message'], args => this.spawn(owner, args.message, args.fork_context === true, args.nickname)),
+            definition('spawn_agent', 'Start an independent child agent asynchronously. Same model, inherited permissions, shared workspace (not worktree). Up to 6 open children across the tree and depth 3. Use for explicitly delegated independent tasks with disjoint file ownership; returns ID, not a finished result. Choose a role template when the task is reconnaissance, planning, defensive audit, implementation, verification, or reporting. Pass task_id to run a ready task from the persistent task plan.', { message, fork_context: { type: 'boolean', description: 'Copy bounded parent context as reference.' }, nickname: { type: 'string', description: 'Short display name.' }, role, task_id: taskId }, ['message'], args => this.spawn(owner, args.message, args.fork_context === true, args.nickname, args.role || 'general', String(args.task_id || ''))),
+            definition('orchestrate_agents', 'Start several direct child agents from one bounded task plan. Use only for independent parallel work with disjoint ownership. Each item needs a concrete message; optional nickname, role, task_id and fork_context mirror spawn_agent. Returns spawned IDs immediately; use wait_agent for results.', { tasks: { type: 'array', description: '1–6 child task specifications.', items: { type: 'object', description: 'Child task specification.', properties: { message, nickname: { type: 'string', description: 'Short display name.' }, role, task_id: taskId, fork_context: { type: 'boolean', description: 'Copy bounded parent context as reference.' } }, required: ['message'] } } }, ['tasks'], args => {
+                if (!Array.isArray(args.tasks) || !args.tasks.length || args.tasks.length > 6)
+                    throw new Error('tasks must contain 1–6 child task specifications.');
+                for (const task of args.tasks) {
+                    if (!task || typeof task !== 'object' || typeof task.message !== 'string' || !task.message.trim())
+                        throw new Error('every child task needs a non-empty message.');
+                    const assignment = task.task_id ? this.taskAssignment(String(task.task_id)) : null;
+                    if (task.role && !(0, SubAgentRoles_1.isSubAgentRole)(task.role))
+                        throw new Error(`Unknown sub-agent role: ${task.role}`);
+                    if (assignment && task.role && assignment.role !== task.role)
+                        throw new Error(`Task ${assignment.id} requires role ${assignment.role}; remove the conflicting role or update the task.`);
+                }
+                const open = [...this.entries.values()].filter(entry => entry.record.status !== 'closed').length;
+                if (open + args.tasks.length > (this.options.maxAgents ?? 6))
+                    throw new Error('Sub-agent limit reached; close an existing agent first.');
+                return { agents: args.tasks.map((task) => this.spawn(owner, task.message, task.fork_context === true, task.nickname, task.role || 'general', String(task.task_id || ''))) };
+            }),
             definition('send_input', 'Send input to an existing direct child. Queued by default; interrupt cancels current execution and waits for cleanup before processing new input.', { id, message, interrupt: { type: 'boolean', description: 'Interrupt the current task before processing this input.' } }, ['id', 'message'], args => this.send(owner, args.id, args.message, args.interrupt === true)),
             definition('wait_agent', 'Wait until at least one listed child settles or timeout. A timeout does not cancel children. Check returned status and output before reporting success.', { ids: { type: 'array', description: 'Direct child IDs.', items: id }, timeout_ms: { type: 'integer', minimum: 0, maximum: 300000, description: '0–300000 milliseconds, default 30000.' } }, ['ids'], (args, signal) => this.wait(owner, args.ids, args.timeout_ms ?? 30000, signal)),
             definition('close_agent', 'Cancel and close a child and all its descendants, awaiting real cleanup. Releases open-agent slots and retains history.', { id }, ['id'], args => this.close(owner, args.id)),
